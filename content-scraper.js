@@ -98,10 +98,13 @@
       const img = el.querySelector('img');
       const thumbnail = img ? (img.getAttribute('src') || '') : '';
 
-      // Metadata: new style ".ytContentMetadataViewModelMediumText" or old style "#metadata-line"
-      const metaNew = el.querySelector('.ytContentMetadataViewModelMediumText');
+      // Metadata: new style has one element per part, with the full text ("7 days ago")
+      // in aria-label and a short form ("7d ago") on screen. Old style is "#metadata-line".
+      const metaParts = [...el.querySelectorAll('.ytContentMetadataViewModelMetadataText')];
       const metaOld = el.querySelector('#metadata-line span:last-child, .inline-metadata-item:last-child');
-      const rawMeta = (metaNew || metaOld)?.textContent?.trim() || '';
+      const rawMeta = metaParts.length > 0
+        ? metaParts.map(part => part.getAttribute('aria-label') || part.textContent.trim()).join(' • ')
+        : metaOld?.textContent?.trim() || '';
       const { publishedLabel, isStreamed, isLive } = parseMetaText(rawMeta);
 
       // Duration / LIVE badge
@@ -109,13 +112,13 @@
       const badgeText = badgeEl ? badgeEl.textContent.trim() : '';
       const badgeIsLive = /^LIVE$/i.test(badgeText);
 
-      // Watched progress bar
-      let watchedPercent = 0;
-      const progressEl = el.querySelector('#progress, ytd-thumbnail-overlay-resume-playback-renderer');
-      if (progressEl) {
-        const width = progressEl.style?.width;
-        watchedPercent = width ? (parseInt(width, 10) || 1) : 1;
-      }
+      // Watched progress bar: current layout first, then the two older ones
+      const progressEl = el.querySelector(
+        '.ytThumbnailOverlayProgressBarHostWatchedProgressBarSegment, ' +
+        '.ytwThumbnailOverlayResumePlaybackRendererThumbnailOverlayResumePlaybackProgress, ' +
+        'ytd-thumbnail-overlay-resume-playback-renderer #progress'
+      );
+      const watchedPercent = progressEl ? (parseInt(progressEl.style.width, 10) || 1) : 0;
 
       // Determine type
       let type = defaultType;

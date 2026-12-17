@@ -35,6 +35,24 @@ Chrome Web Store link coming soon. For now, sideload:
 4. Set your **Max video age** (how far back to look)
 5. Hit **Scan Now** — vInder will open a YouTube tab, read your subscriptions, and queue new videos
 
+## Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| `→` or `W` | Watch (save for later) |
+| `←` or `X` | Ignore |
+| `↓` or `S` | Skip |
+| `↑` or `Z` | Undo |
+| `Shift` + `←` or `Shift` + `X` | Ignore everything left from this channel |
+| `L` | List view |
+| `C` | Clear menu |
+
+## Clearing the backlog
+
+Press **C** (or **Clear...** at the bottom of the panel) to clear videos in bulk: watched, older than a number of days, from the current channel, streams, or everything. Each option shows how many videos it would remove, and **Undo** (or `↑`) brings them back in one step. Clearing only affects vInder's queue, not YouTube.
+
+A video counts as watched at 90% or more. vInder reads this from the progress bars on channel pages and from the first page of your YouTube history, checked at the start of each scan or when you click **Check YouTube history**. To keep watched videos out of the queue altogether, turn on **Hide videos I've already watched** in Settings.
+
 ## Permissions
 
 | Permission | Why |

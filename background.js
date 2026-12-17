@@ -29,19 +29,6 @@ function shuffleArray(arr) {
   return a;
 }
 
-function parsePublishedLabel(label) {
-  if (!label) return null;
-  const match = label.match(/(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago/i);
-  if (!match) return null;
-  const num = parseInt(match[1], 10);
-  const unit = match[2].toLowerCase();
-  const multipliers = {
-    second: 1000, minute: 60000, hour: 3600000,
-    day: 86400000, week: 604800000, month: 2592000000, year: 31536000000
-  };
-  return Date.now() - num * (multipliers[unit] || 0);
-}
-
 // --- Progress messaging ---
 
 function sendProgress(data) {
@@ -236,6 +223,46 @@ async function expandAndReadSidebar(tabId) {
   return data;
 }
 
+// --- Watch history ---
+
+// Finds the page's embedded data and returns { videoId: percentWatched }
+function extractWatchedPercents(html) {
+  const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/s);
+  if (!match) throw new Error('could not read the history page');
+
+  const percents = {};
+  const walk = (node, videoId) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(child => walk(child, videoId)); return; }
+    // Current layout uses contentId on each video, the older one videoId
+    const id = (typeof node.contentId === 'string' && node.contentId)
+            || (typeof node.videoId === 'string' && node.videoId)
+            || videoId;
+    const percent = node.thumbnailOverlayProgressBarViewModel?.startPercent
+                 ?? node.thumbnailOverlayResumePlaybackRenderer?.percentDurationWatched;
+    if (id && percent > 0) percents[id] = Math.max(percents[id] || 0, Math.round(percent));
+    for (const child of Object.values(node)) walk(child, id);
+  };
+  walk(JSON.parse(match[1]), null);
+  return percents;
+}
+
+// Reads recent YouTube history (no tab needed) and updates queued videos
+async function refreshWatched() {
+  const response = await fetch('https://www.youtube.com/feed/history', { credentials: 'include' });
+  if (!response.ok) throw new Error(`history page returned HTTP ${response.status}`);
+  const html = await response.text();
+  if (!html.includes('"LOGGED_IN":true')) throw new Error('not signed in to YouTube');
+
+  const percents = extractWatchedPercents(html);
+  const updated = await updateWatchedPercents(percents);
+  if (updated > 0) {
+    try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+  }
+  console.log(`[vInder] History: ${Object.keys(percents).length} watched videos, ${updated} queued videos updated`);
+  return { percents, updated };
+}
+
 // --- Channel scraping ---
 
 async function inlineVideoScrape(tabId) {
@@ -253,14 +280,21 @@ async function inlineVideoScrape(tabId) {
           const m = href.match(/[?&]v=([^&]+)/);
           if (!m || seen.has(m[1])) return;
           seen.add(m[1]);
-          const meta = el.querySelector('.ytContentMetadataViewModelMediumText') || el.querySelector('#metadata-line span:last-child');
-          const rawMeta = meta?.textContent?.trim() || '';
+          const metaParts = [...el.querySelectorAll('.ytContentMetadataViewModelMetadataText')];
+          const rawMeta = metaParts.length > 0
+            ? metaParts.map(part => part.getAttribute('aria-label') || part.textContent.trim()).join(' • ')
+            : el.querySelector('#metadata-line span:last-child')?.textContent?.trim() || '';
           const parts = rawMeta.split('•').map(s => s.trim());
           const timePart = parts.length > 1 ? parts[parts.length - 1] : rawMeta;
           const publishedLabel = timePart.replace(/^Streamed\s+/i, '').trim();
           const isLive = /\bLIVE\b|watching now/i.test(rawMeta);
           const isStreamed = /\bStreamed\b/i.test(rawMeta);
           const img = el.querySelector('img');
+          const progressEl = el.querySelector(
+            '.ytThumbnailOverlayProgressBarHostWatchedProgressBarSegment, ' +
+            '.ytwThumbnailOverlayResumePlaybackRendererThumbnailOverlayResumePlaybackProgress, ' +
+            'ytd-thumbnail-overlay-resume-playback-renderer #progress'
+          );
           items.push({
             videoId: m[1],
             title: linkEl.textContent.trim() || 'Untitled',
@@ -268,7 +302,8 @@ async function inlineVideoScrape(tabId) {
             publishedLabel,
             url: 'https://www.youtube.com/watch?v=' + m[1],
             type: (isLive || isStreamed) ? 'stream' : 'video',
-            isLive
+            isLive,
+            watchedPercent: progressEl ? (parseInt(progressEl.style.width, 10) || 1) : 0
           });
         });
         return { items, rendererCount: elements.length };
@@ -317,7 +352,7 @@ async function scrapeChannelPage(channelUrl, pageType) {
   }
 }
 
-async function scrapeChannelAndQueue(channel, logEntry, settings) {
+async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercents) {
   const allItems = [];
 
   for (const pageType of ['videos', 'streams']) {
@@ -327,6 +362,7 @@ async function scrapeChannelAndQueue(channel, logEntry, settings) {
       data.items.forEach(item => {
         item.channelName = channel.channelName;
         item.channelId = channel.channelId;
+        item.watchedPercent = Math.max(item.watchedPercent || 0, historyPercents[item.videoId] || 0);
       });
       allItems.push(...data.items);
     }
@@ -335,6 +371,9 @@ async function scrapeChannelAndQueue(channel, logEntry, settings) {
 
   logEntry.channelsProcessed++;
   console.log(`[vInder] ${channel.channelName}: ${allItems.length} items scraped`);
+
+  // Already-queued videos may have been watched since they were added
+  await updateWatchedPercents(Object.fromEntries(allItems.map(i => [i.videoId, i.watchedPercent])));
 
   // Delta detection
   const maxAgeMs = settings.maxAgeDays * 86400000;
@@ -397,6 +436,16 @@ async function runScrape() {
 
   const scrapeSettings = await getSettings();
   const scrapeAccountName = scrapeSettings.confirmedAccountName || null;
+  // Best effort: a history problem shouldn't stop the scan
+  let historyPercents = {};
+  sendProgress({ phase: 'starting', message: 'Checking watch history...' });
+  try {
+    historyPercents = (await refreshWatched()).percents;
+  } catch (err) {
+    console.warn('[vInder] Watch history check failed:', err.message);
+    logEntry.errors.push(`Watch history: ${err.message}`);
+  }
+
   sendProgress({ phase: 'starting', message: `Opening YouTube${scrapeAccountName ? ` as "${scrapeAccountName}"` : ''}...` });
 
   try {
@@ -457,7 +506,7 @@ async function runScrape() {
       });
 
       try {
-        const newCount = await scrapeChannelAndQueue(channel, logEntry, settings);
+        const newCount = await scrapeChannelAndQueue(channel, logEntry, settings, historyPercents);
         if (newCount > 0) {
           sendProgress({
             phase: 'scraping',
@@ -950,6 +999,14 @@ async function runDiagnostics() {
   const diagAuthuser = diagSettings.accountIndex ?? 0;
 
   try {
+    // Watch history (doesn't need a tab)
+    try {
+      const count = Object.keys((await refreshWatched()).percents).length;
+      count > 0 ? pass('Watch history', `${count} watched videos`) : warn('Watch history', 'No watched videos found');
+    } catch (err) {
+      fail('Watch history', err.message);
+    }
+
     // Test 1: Open YouTube
     tab = await openTab(`https://www.youtube.com/?authuser=${diagAuthuser}`);
     await randomDelay(2000, 3000);
@@ -1063,6 +1120,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'GET_SCRAPE_STATUS') {
     sendResponse({ inProgress: scrapeInProgress });
     return false;
+  }
+  if (message.action === 'REFRESH_WATCHED') {
+    refreshWatched().then(r => sendResponse({ updated: r.updated })).catch(e => sendResponse({ error: e.message }));
+    return true;
   }
   if (message.action === 'PUSH_TO_PLAYLIST') {
     const { videos, playlistName } = message;

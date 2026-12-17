@@ -3,6 +3,11 @@ let currentIndex = 0;
 let settingsVisible = false;
 let listVisible = false;
 let watchVisible = false;
+let clearVisible = false;
+
+// Newest last. Entries: { action, videoId, count, previous, addedToWatch }
+// Kept in session storage so closing the panel doesn't lose the undo.
+const MAX_UNDO = 50;
 let undoStack = [];
 
 const cardContainer = document.getElementById('cardContainer');
@@ -13,55 +18,74 @@ const queueBadge = document.getElementById('queueBadge');
 const footerText = document.getElementById('footerText');
 const settingsPanel = document.getElementById('settingsPanel');
 
-const cardThumbnail = document.getElementById('cardThumbnail');
 const cardTypeBadge = document.getElementById('cardTypeBadge');
 const cardTitle = document.getElementById('cardTitle');
 const cardChannel = document.getElementById('cardChannel');
 const cardPublished = document.getElementById('cardPublished');
 
-async function loadQueue(resetPosition = true) {
-  const currentVideoId = queue[currentIndex]?.videoId;
-  queue = await getQueue();
+// Swipes update the screen at once and save in the background. Saves, undos and
+// queue reloads run one at a time, in the order they were asked for.
+let lastTask = Promise.resolve();
+function inOrder(task) {
+  const run = lastTask.then(task);
+  lastTask = run.catch(() => {});
+  return run;
+}
 
-  if (resetPosition) {
-    currentIndex = 0;
-  } else {
-    // Preserve position: find where the current video is in the new queue
-    if (currentVideoId) {
-      const newIdx = queue.findIndex(item => item.videoId === currentVideoId);
-      currentIndex = newIdx >= 0 ? newIdx : Math.min(currentIndex, queue.length);
+function loadQueue(resetPosition = true) {
+  return inOrder(async () => {
+    const fresh = await getQueue();
+    if (resetPosition) {
+      queue = fresh;
+      currentIndex = 0;
+    } else {
+      replaceQueue(fresh, queue[currentIndex]?.videoId);
     }
-  }
+    updateUI();
+  });
+}
 
-  updateUI();
-  if (listVisible) renderQueueList();
+// Swap in a fresh queue and stay on `videoId`. If that video is gone (or we were
+// already at the end), move to the first video not yet passed this session.
+function replaceQueue(fresh, videoId) {
+  const passed = new Set(queue.slice(0, currentIndex).map(item => item.videoId));
+  queue = fresh;
+  let idx = queue.findIndex(item => item.videoId === videoId);
+  if (idx < 0) idx = queue.findIndex(item => !passed.has(item.videoId));
+  currentIndex = idx >= 0 ? idx : queue.length;
+}
+
+function cardViewActive() {
+  return !settingsVisible && !listVisible && !watchVisible && !clearVisible;
 }
 
 function updateUI() {
-
   const remaining = queue.length - currentIndex;
   queueBadge.textContent = remaining;
   footerText.textContent = `${remaining} item${remaining !== 1 ? 's' : ''} remaining`;
+  document.getElementById('btnClearMenu').classList.toggle('hidden', remaining === 0);
 
-  if (remaining <= 0) {
+  if (remaining === 0) {
     videoCard.classList.add('hidden');
-    actionsBar.classList.add('hidden');
     emptyState.classList.remove('hidden');
   } else {
     emptyState.classList.add('hidden');
     showCard(queue[currentIndex]);
   }
+  actionsBar.classList.toggle('hidden', remaining === 0 || !cardViewActive());
+
+  renderUndoBar();
+  if (listVisible) renderQueueList();
+  if (clearVisible) renderClearPanel();
 }
 
 function showCard(item) {
-  videoCard.classList.remove('hidden', 'swipe-left', 'swipe-right', 'swipe-up');
-  actionsBar.classList.remove('hidden');
-
-  const thumbSrc = item.thumbnail || `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`;
-  cardThumbnail.src = thumbSrc;
-  cardThumbnail.onerror = () => {
-    cardThumbnail.src = `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`;
-  };
+  videoCard.classList.remove('hidden');
+  showThumbnail(item);
+  // Have the next few ready, so fast swiping doesn't outrun the images
+  queue.slice(currentIndex + 1, currentIndex + 6).forEach(next => {
+    new Image().src = thumbnailUrl(next);
+  });
 
   cardTitle.textContent = item.title;
   cardChannel.textContent = item.channelName;
@@ -76,7 +100,7 @@ function showCard(item) {
   } else {
     progress.style.display = 'none';
   }
-  watchedBadge.style.display = item.watchedPercent >= 90 ? 'block' : 'none';
+  watchedBadge.style.display = isWatched(item) ? 'block' : 'none';
 
   if (item.isLive) {
     cardTypeBadge.textContent = 'LIVE';
@@ -88,61 +112,99 @@ function showCard(item) {
     cardTypeBadge.textContent = 'VIDEO';
     cardTypeBadge.className = 'type-badge video';
   }
-
-  void videoCard.offsetWidth;
-  videoCard.style.transform = '';
-  videoCard.style.opacity = '';
 }
 
-let actionInProgress = false;
+function thumbnailUrl(item) {
+  return item.thumbnail || `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`;
+}
 
-async function handleAction(action) {
-  if (actionInProgress) return;
+// Uses a new <img> per video: reusing one keeps the old picture up until the next loads
+function showThumbnail(item) {
+  const current = document.getElementById('cardThumbnail');
+  if (current.dataset.videoId === item.videoId) return;
+  const img = new Image();
+  img.id = 'cardThumbnail';
+  img.alt = 'thumbnail';
+  img.dataset.videoId = item.videoId;
+  img.onerror = () => {
+    img.onerror = null;
+    img.src = `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`;
+  };
+  img.src = thumbnailUrl(item);
+  current.replaceWith(img);
+}
+
+// Animates a copy of the card away, so the real one can show the next video at once
+function flyAway(animClass) {
+  document.querySelector('.card-ghost')?.remove();
+  const { left, top, width } = videoCard.getBoundingClientRect();
+  const ghost = videoCard.cloneNode(true);
+  ghost.removeAttribute('id');
+  ghost.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
+  ghost.classList.add('card-ghost');
+  Object.assign(ghost.style, { left: `${left}px`, top: `${top}px`, width: `${width}px` });
+  document.body.appendChild(ghost);
+  void ghost.offsetWidth; // start the transition from the card's position
+  ghost.classList.add(animClass);
+  setTimeout(() => ghost.remove(), 300);
+}
+
+let undosPending = 0;
+
+function handleAction(action) {
+  // An undo is about to bring back another card; act on that one, not this one
+  if (undosPending > 0) { lastTask.then(() => handleAction(action)); return; }
   if (currentIndex >= queue.length) return;
-  actionInProgress = true;
 
   const item = queue[currentIndex];
-  const animClass = action === 'watched' ? 'swipe-right'
-                  : action === 'ignored' ? 'swipe-left'
-                  : 'swipe-up';
-
-  videoCard.classList.add(animClass);
-
-  if (action === 'watched') {
-    await addToWatchLater(item);
-  }
-
-  undoStack.push({ videoId: item.videoId, action, index: currentIndex });
-  await markItem(item.videoId, action);
+  flyAway(action === 'watched' ? 'swipe-right'
+        : action === 'ignored' ? 'swipe-left'
+        : 'swipe-down');
   currentIndex++;
+  updateUI();
 
-  setTimeout(() => {
-    updateUI();
-    actionInProgress = false;
-  }, 300);
+  return inOrder(async () => {
+    const addedToWatch = action === 'watched' && await addToWatchLater(item);
+    const previous = await markItems([item.videoId], action);
+    pushUndo({ action, videoId: item.videoId, count: 1, previous, addedToWatch });
+  });
 }
 
-async function undoLast() {
-  if (undoStack.length === 0) return;
-  const last = undoStack.pop();
+function pushUndo(entry) {
+  undoStack.push(entry);
+  undoStack = undoStack.slice(-MAX_UNDO);
+  chrome.storage.session.set({ undoStack });
+  renderUndoBar();
+}
 
-  // Remove the status from processedItems
-  const result = await chrome.storage.local.get('processedItems');
-  const processed = result.processedItems || {};
-  delete processed[last.videoId];
-  await chrome.storage.local.set({ processedItems: processed });
+function undoLast() {
+  undosPending++;
+  return inOrder(async () => {
+    if (undoStack.length === 0) return;
+    const last = undoStack.pop();
+    chrome.storage.session.set({ undoStack });
 
-  // If it was a watch, also remove from watch later
-  if (last.action === 'watched') {
-    await removeFromWatchLater([last.videoId]);
+    await restoreItems(last.previous);
+    if (last.addedToWatch) {
+      await removeFromWatchLater([last.videoId]);
+      if (watchVisible) renderWatchLater();
+    }
+
+    // Reload from storage so the restored videos reappear, back on the same card
+    replaceQueue(await getQueue(), last.videoId);
+    updateUI();
+  }).finally(() => { undosPending--; });
+}
+
+// After a bulk clear, offer undo until the next action
+function renderUndoBar() {
+  const last = undoStack[undoStack.length - 1];
+  const show = last?.action === 'cleared';
+  document.getElementById('undoBar').classList.toggle('hidden', !show);
+  if (show) {
+    document.getElementById('undoBarText').textContent =
+      `Cleared ${last.count} video${last.count !== 1 ? 's' : ''}`;
   }
-
-  // Reload queue from storage so the un-processed item reappears
-  queue = await getQueue();
-  // Find the item's position in the refreshed queue
-  const idx = queue.findIndex(item => item.videoId === last.videoId);
-  currentIndex = idx >= 0 ? idx : Math.min(last.index, queue.length);
-  updateUI();
 }
 
 // Action button listeners
@@ -150,16 +212,29 @@ document.getElementById('btnWatch').addEventListener('click', () => handleAction
 document.getElementById('btnIgnore').addEventListener('click', () => handleAction('ignored'));
 document.getElementById('btnSkip').addEventListener('click', () => handleAction('skipped'));
 document.getElementById('btnUndo').addEventListener('click', () => undoLast());
+document.getElementById('btnUndoBar').addEventListener('click', () => undoLast());
 
 // Keyboard shortcuts
 document.addEventListener('keydown', (e) => {
   if (settingsVisible) return;
-  if (e.key === 'l' || e.key === 'L') { toggleListView(); return; }
-  if (e.key === 'z' || e.key === 'Z') { undoLast(); return; }
-  if (listVisible) return;
-  if (e.key === 'ArrowRight' || e.key === 'w') handleAction('watched');
-  else if (e.key === 'ArrowLeft' || e.key === 'x') handleAction('ignored');
-  else if (e.key === 'ArrowDown' || e.key === 's') handleAction('skipped');
+  // Leave browser shortcuts (Ctrl+S, Ctrl+X...) and form fields alone
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.matches('input, select, textarea')) return;
+
+  const key = e.key.toLowerCase();
+  if (key === 'l') { toggleListView(); return; }
+  if (key === 'c') { toggleClearPanel(); return; }
+  if (key === 'z' && !watchVisible) { undoLast(); return; }
+
+  // Everything below acts on the card, so only when the card is on screen
+  if (!cardViewActive()) return;
+  if (key.startsWith('arrow')) e.preventDefault(); // no scrolling
+  if (e.repeat) return; // holding a key shouldn't run through the queue
+  if (e.shiftKey && (key === 'arrowleft' || key === 'x')) clearFromQueue('channel');
+  else if (key === 'arrowright' || key === 'w') handleAction('watched');
+  else if (key === 'arrowleft' || key === 'x') handleAction('ignored');
+  else if (key === 'arrowdown' || key === 's') handleAction('skipped');
+  else if (key === 'arrowup') undoLast();
 });
 
 // Run / Stop buttons
@@ -195,11 +270,14 @@ document.getElementById('btnEmptyRun').addEventListener('click', triggerRun);
 
 // List view
 const queueListPanel = document.getElementById('queueListPanel');
+const clearPanel = document.getElementById('clearPanel');
 
 function hideAllPanels() {
   settingsVisible = false;
   listVisible = false;
   watchVisible = false;
+  clearVisible = false;
+  clearPanel.classList.remove('visible');
   settingsPanel.classList.remove('visible');
   queueListPanel.classList.remove('visible');
   document.getElementById('watchPanel').classList.remove('visible');
@@ -260,6 +338,100 @@ function renderQueueList() {
 }
 
 document.getElementById('btnListView').addEventListener('click', toggleListView);
+
+// Clear menu
+const DAY_MS = 86400000;
+let clearAgeDays = null; // follows the max age setting until changed here
+
+async function toggleClearPanel() {
+  if (clearVisible) { hideAllPanels(); return; }
+  if (queue.length - currentIndex === 0) return;
+  if (clearAgeDays === null) clearAgeDays = (await getSettings()).maxAgeDays;
+  hideAllPanels();
+  clearVisible = true;
+  clearPanel.classList.add('visible');
+  cardContainer.classList.add('hidden');
+  actionsBar.classList.add('hidden');
+  document.getElementById('clearAgeDays').value = String(clearAgeDays);
+  document.getElementById('historyStatus').textContent = '';
+  renderClearPanel();
+}
+
+// Works on the same videos the "remaining" count covers, so skipped ones are left alone
+function getClearTargets(kind) {
+  const remaining = queue.slice(currentIndex);
+  if (remaining.length === 0) return [];
+  switch (kind) {
+    case 'watched': return remaining.filter(isWatched);
+    case 'old': {
+      const cutoff = Date.now() - clearAgeDays * DAY_MS;
+      return remaining.filter(item => {
+        const published = getPublishedTime(item);
+        return published !== null && published < cutoff;
+      });
+    }
+    case 'channel': return remaining.filter(item => item.channelId === remaining[0].channelId);
+    case 'streams': return remaining.filter(item => item.isLive || item.type === 'stream');
+    case 'all': return remaining;
+  }
+  return [];
+}
+
+function renderClearPanel() {
+  document.getElementById('clearChannelName').textContent = queue[currentIndex]?.channelName || '';
+  clearPanel.querySelectorAll('[data-clear]').forEach(btn => {
+    const count = getClearTargets(btn.dataset.clear).length;
+    btn.textContent = `Clear ${count}`;
+    btn.disabled = count === 0;
+  });
+}
+
+function clearFromQueue(kind) {
+  if (undosPending > 0) { lastTask.then(() => clearFromQueue(kind)); return; }
+  const ids = getClearTargets(kind).map(item => item.videoId);
+  if (ids.length === 0) return;
+  const currentVideoId = queue[currentIndex].videoId;
+  hideAllPanels(); // also stops a double-click clearing a second batch
+  const cleared = new Set(ids);
+  queue = queue.filter((item, i) => i < currentIndex || !cleared.has(item.videoId));
+  updateUI();
+
+  return inOrder(async () => {
+    const previous = await markItems(ids, 'ignored');
+    pushUndo({ action: 'cleared', videoId: currentVideoId, count: ids.length, previous });
+    // A reload that was already under way may have brought them back
+    replaceQueue(await getQueue(), queue[currentIndex]?.videoId);
+    updateUI();
+  });
+}
+
+document.getElementById('btnClearMenu').addEventListener('click', toggleClearPanel);
+clearPanel.querySelectorAll('[data-clear]').forEach(btn => {
+  btn.addEventListener('click', () => clearFromQueue(btn.dataset.clear));
+});
+document.getElementById('clearAgeDays').addEventListener('change', (e) => {
+  clearAgeDays = parseInt(e.target.value, 10);
+  renderClearPanel();
+});
+
+document.getElementById('btnCheckHistory').addEventListener('click', async (e) => {
+  const btn = e.target;
+  const status = document.getElementById('historyStatus');
+  btn.disabled = true;
+  status.textContent = 'Checking...';
+  try {
+    const resp = await chrome.runtime.sendMessage({ action: 'REFRESH_WATCHED' });
+    if (resp.error) throw new Error(resp.error);
+    await loadQueue(false);
+    status.textContent = resp.updated > 0
+      ? `Updated ${resp.updated} video${resp.updated !== 1 ? 's' : ''}`
+      : 'Nothing new';
+  } catch (err) {
+    status.textContent = `Failed: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 // Settings toggle
 document.getElementById('btnSettings').addEventListener('click', () => {
@@ -479,6 +651,7 @@ function showConfirmedBanner(name) {
 async function loadSettings() {
   const settings = await getSettings();
   document.getElementById('settingMaxAge').value = settings.maxAgeDays;
+  document.getElementById('settingHideWatched').checked = settings.hideWatched;
   document.getElementById('settingPlaylistName').value = settings.playlistName || 'vInder';
   populateAccountDropdown(settings.accountNames || null, settings.accountIndex ?? 0, settings.confirmedAccountName || null);
   showConfirmedBanner(settings.confirmedAccountName || null);
@@ -498,6 +671,13 @@ document.getElementById('settingMaxAge').addEventListener('change', async (e) =>
   const settings = await getSettings();
   settings.maxAgeDays = parseInt(e.target.value, 10);
   await saveSettings(settings);
+});
+
+document.getElementById('settingHideWatched').addEventListener('change', async (e) => {
+  const settings = await getSettings();
+  settings.hideWatched = e.target.checked;
+  await saveSettings(settings);
+  loadQueue(false);
 });
 
 document.getElementById('btnConfirmAccount').addEventListener('click', async () => {
@@ -782,4 +962,7 @@ document.getElementById('recentScansToggle').addEventListener('click', () => {
 });
 
 // Initialize
-loadQueue();
+(async () => {
+  undoStack = (await chrome.storage.session.get('undoStack')).undoStack || [];
+  loadQueue();
+})();
