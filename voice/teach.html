@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>vInder voice setup</title>
+  <link rel="stylesheet" href="page.css">
+</head>
+<body>
+  <main>
+    <h1>Teach vInder "skip" and "undo"</h1>
+    <p id="intro">Say each word three times, the way you'd normally say it, in a quiet spot. You'll also say "yes", because "skip" sounds a lot like it to vInder. It takes under a minute.</p>
+    <p id="say" hidden></p>
+    <div id="dots" aria-hidden="true" hidden></div>
+    <div class="buttons">
+      <button id="start">Start</button>
+      <button id="cancel" class="quiet" hidden>Cancel</button>
+      <button id="forget" class="quiet" hidden>Forget my words</button>
+    </div>
+    <p id="status" role="status"></p>
+    <p>Your voice isn't recorded. vInder keeps a set of numbers describing how each word sounds, on this device only.</p>
+  </main>
+  <script src="../storage.js"></script>
+  <script src="voice-core.js"></script>
+  <script src="voice-engine.js"></script>
+  <script src="teach.js"></script>
+</body>
+</html>

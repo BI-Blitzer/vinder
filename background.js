@@ -1,4 +1,4 @@
-importScripts('storage.js');
+importScripts('storage.js', 'parsers.js');
 
 // Open the side panel when the user clicks the toolbar icon
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -7,7 +7,8 @@ const CONSECUTIVE_STALE_THRESHOLD = 7;
 let scrapeInProgress = false;
 let scrapeAborted = false;
 let userTabId = null;
-let activeScrapeTabs = [];
+let activeScrapeTabs = []; // tabs opened by a scan or the diagnostics
+let pushTabs = [];         // the tab a playlist push works in
 
 // --- Randomness helpers ---
 
@@ -37,68 +38,83 @@ function sendProgress(data) {
 
 // --- Tab helpers ---
 
-function waitForTabLoad(tabId, timeoutMs = 30000) {
-  return new Promise(resolve => {
-    const listener = (tid, changeInfo) => {
-      if (tid === tabId && changeInfo.status === 'complete') {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve(true);
-      }
-    };
-    chrome.tabs.onUpdated.addListener(listener);
-    setTimeout(() => { chrome.tabs.onUpdated.removeListener(listener); resolve(true); }, timeoutMs);
-  });
-}
-
-function waitForTabComplete(tabId, timeoutMs = 8000) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs);
-    const listener = (id, changeInfo) => {
-      if (id === tabId && changeInfo.status === 'complete') {
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(listener);
-        setTimeout(resolve, 600); // brief settle after complete
-      }
-    };
-    chrome.tabs.onUpdated.addListener(listener);
-  });
-}
-
-
-async function openTab(url) {
+// Opens a scan tab. Background tabs (active: false) don't take the user away from what
+// they're doing; YouTube only draws its pages in a visible tab, so DOM reads need active.
+function createTab(url, active, list = activeScrapeTabs) {
   return new Promise((resolve, reject) => {
-    chrome.tabs.create({ url, active: true }, tab => {
+    chrome.tabs.create({ url, active }, tab => {
       if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
-      activeScrapeTabs.push(tab.id);
-      const listener = (tabId, changeInfo) => {
-        if (tabId === tab.id && changeInfo.status === 'complete') {
-          chrome.tabs.onUpdated.removeListener(listener);
-          resolve(tab);
-        }
-      };
-      chrome.tabs.onUpdated.addListener(listener);
-      setTimeout(() => { chrome.tabs.onUpdated.removeListener(listener); resolve(tab); }, 30000);
+      list.push(tab.id);
+      resolve(tab);
     });
   });
 }
 
-async function closeTab(tabId) {
-  activeScrapeTabs = activeScrapeTabs.filter(id => id !== tabId);
-  try { await chrome.tabs.remove(tabId); } catch (e) {}
-  if (userTabId) {
+function waitForComplete(tabId, timeoutMs = 30000) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    };
+    const listener = (id, changeInfo) => {
+      if (id === tabId && changeInfo.status === 'complete') finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(listener);
+    // It may have finished loading before the listener was added
+    chrome.tabs.get(tabId).then(t => { if (t.status === 'complete') finish(); }).catch(finish);
+  });
+}
+
+async function openTab(url, { active = true } = {}) {
+  const tab = await createTab(url, active);
+  await waitForComplete(tab.id);
+  return tab;
+}
+
+// Brings a background scan tab to the front, for reads that need YouTube to draw the page
+async function showTab(tabId) {
+  try { await chrome.tabs.update(tabId, { active: true }); } catch (e) {}
+}
+
+// Only hand focus back if the closed tab had it, so a user who has moved to
+// another tab in the meantime isn't pulled back.
+async function closeTabs(tabIds) {
+  let hadFocus = false;
+  for (const tabId of tabIds) {
+    activeScrapeTabs = activeScrapeTabs.filter(id => id !== tabId);
+    pushTabs = pushTabs.filter(id => id !== tabId);
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.active) hadFocus = true;
+      await chrome.tabs.remove(tabId);
+    } catch (e) {}
+  }
+  if (hadFocus && userTabId) {
     try { await chrome.tabs.update(userTabId, { active: true }); } catch (e) {}
   }
 }
 
-async function forceCloseAllScrapeTabs() {
-  for (const tabId of activeScrapeTabs) {
-    try { await chrome.tabs.remove(tabId); } catch (e) {}
-  }
-  activeScrapeTabs = [];
-  if (userTabId) {
-    try { await chrome.tabs.update(userTabId, { active: true }); } catch (e) {}
-  }
+async function closeTab(tabId) {
+  await closeTabs([tabId]);
 }
+
+async function forceCloseAllScrapeTabs() {
+  await closeTabs([...activeScrapeTabs]);
+}
+
+async function rememberUserTab() {
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    userTabId = activeTab?.id || null;
+  } catch (e) { userTabId = null; }
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function injectScraper(tabId) {
   try {
@@ -223,12 +239,96 @@ async function expandAndReadSidebar(tabId) {
   return data;
 }
 
+// --- Subscriptions without a visible tab ---
+
+// Opens youtube.com (in the background unless asked) and listens for the headers and
+// context YouTube's own requests carry, which route calls to the right brand account.
+async function openYouTubeSession({ active = false, list = activeScrapeTabs } = {}) {
+  const tab = await createTab('https://www.youtube.com/', active, list);
+  const session = { tab };
+  await captureSession(session, () => waitForComplete(tab.id));
+  return session;
+}
+
+async function captureSession(session, load) {
+  const tabId = session.tab.id;
+  const headersPromise = captureYouTubeHeaders(tabId);
+  const contextPromise = captureYouTubeInnerTubeContext(tabId);
+  await load();
+  await randomDelay(1500, 2000);
+  session.capturedHeaders = await Promise.race([headersPromise, sleep(1000).then(() => null)]);
+  session.capturedContext = await Promise.race([contextPromise, sleep(500).then(() => null)]);
+}
+
+// Last resort when a background tab made no signed-in requests to learn from:
+// bring it to the front and load it again, as vInder always used to.
+async function recaptureVisible(session) {
+  await showTab(session.tab.id);
+  await captureSession(session, async () => {
+    await chrome.tabs.reload(session.tab.id);
+    await sleep(300);
+    await waitForComplete(session.tab.id);
+  });
+}
+
+// Fresh auth for the session's tab, keeping what was captured from YouTube's requests
+async function sessionAuth(session) {
+  const auth = await getYouTubeAuth(session.tab.id);
+  if (!auth) return null;
+  if (session.capturedHeaders) {
+    auth.capturedHeaders = session.capturedHeaders;
+    const authUserHdr = session.capturedHeaders.find(h => h.name.toLowerCase() === 'x-goog-authuser');
+    if (authUserHdr?.value !== undefined) auth.authUser = authUserHdr.value;
+  }
+  if (session.capturedContext) auth.innerTubeContext = session.capturedContext;
+  return auth;
+}
+
+// The sidebar's list, asked for directly instead of read off the page
+async function readGuide(session) {
+  const auth = await sessionAuth(session);
+  if (!auth) return { error: 'not signed in to YouTube', signedOut: true };
+  const res = await innerTubeRequest(session.tab.id, auth, 'guide', {});
+  if (!res?.ok) return { error: `guide request failed (HTTP ${res?.status ?? '?'})` };
+  let json;
+  try { json = JSON.parse(res.text); } catch (e) { return { error: 'guide answer could not be read' }; }
+  const guide = parseGuide(json);
+  if (!guide.readable) {
+    return { error: guide.totalEntries ? 'guide did not say which channels are new' : 'no subscriptions in guide' };
+  }
+  return { ...guide, displayName: auth.displayName, method: 'guide' };
+}
+
+// Channels with new videos. Uses one background tab; only if YouTube's answer can't be
+// read does it show that tab and read the sidebar as before.
+async function readSubscriptions(onStatus = () => {}) {
+  const session = await openYouTubeSession();
+  try {
+    const guide = await readGuide(session).catch(err => ({ error: err.message }));
+    if (!guide.error) {
+      console.log(`[vInder] Guide: ${guide.totalEntries} subscriptions, ${guide.channels.length} active (${guide.liveCount} live)`);
+      return guide;
+    }
+    if (guide.signedOut) return guide;
+
+    console.warn('[vInder] Guide read failed, reading the sidebar instead:', guide.error);
+    onStatus(`Reading the sidebar instead (${guide.error})...`);
+    await showTab(session.tab.id);
+    await randomDelay(1500, 2500);
+    if (!await waitForSidebar(session.tab.id)) return { error: 'YouTube sidebar did not load', channels: [] };
+    const sidebar = await expandAndReadSidebar(session.tab.id);
+    return { ...sidebar, method: 'sidebar', guideError: guide.error };
+  } finally {
+    await closeTab(session.tab.id);
+  }
+}
+
 // --- Watch history ---
 
 // Finds the page's embedded data and returns { videoId: percentWatched }
 function extractWatchedPercents(html) {
-  const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/s);
-  if (!match) throw new Error('could not read the history page');
+  const data = extractInitialData(html);
+  if (!data) throw new Error('could not read the history page');
 
   const percents = {};
   const walk = (node, videoId) => {
@@ -243,7 +343,7 @@ function extractWatchedPercents(html) {
     if (id && percent > 0) percents[id] = Math.max(percents[id] || 0, Math.round(percent));
     for (const child of Object.values(node)) walk(child, id);
   };
-  walk(JSON.parse(match[1]), null);
+  walk(data, null);
   return percents;
 }
 
@@ -303,7 +403,9 @@ async function inlineVideoScrape(tabId) {
             url: 'https://www.youtube.com/watch?v=' + m[1],
             type: (isLive || isStreamed) ? 'stream' : 'video',
             isLive,
-            watchedPercent: progressEl ? (parseInt(progressEl.style.width, 10) || 1) : 0
+            watchedPercent: progressEl ? (parseInt(progressEl.style.width, 10) || 1) : 0,
+            duration: isLive ? '' : [...el.querySelectorAll('.ytBadgeShapeText, .badge-shape-wiz__text, ytd-thumbnail-overlay-time-status-renderer #text')]
+              .map(b => b.textContent.trim()).find(t => /^\d{1,3}(:\d{2}){1,2}$/.test(t)) || ''
           });
         });
         return { items, rendererCount: elements.length };
@@ -316,6 +418,100 @@ async function inlineVideoScrape(tabId) {
   }
 }
 
+// Reads a channel page straight from YouTube, no tab needed. Signed-in cookies go
+// along, so watched progress comes back too. null if the page couldn't be read.
+async function fetchChannelPage(channelUrl, pageType) {
+  const url = channelUrl.replace(/\/$/, '') + '/' + pageType;
+  try {
+    const response = await fetch(url, { credentials: 'include' });
+    if (!response.ok) {
+      console.warn(`[vInder] ${url} returned HTTP ${response.status}`);
+      return null;
+    }
+    const result = parseChannelPage(await response.text(), pageType);
+    if (!result.trusted) {
+      console.warn(`[vInder] Could not read ${url}`);
+      return null;
+    }
+    return { type: pageType, items: result.items };
+  } catch (err) {
+    console.warn(`[vInder] Fetch failed: ${url}:`, err.message);
+    return null;
+  }
+}
+
+// --- Video lengths for videos queued before lengths were read ---
+
+const LENGTH_PAGES_PER_RUN = 150; // video pages are about 1 MB each; the rest wait for the next run
+let fillingLengths = null;
+
+// Fills in lengths for the queue and Watch Later without opening tabs: each channel's
+// page first (one request covers its latest 30 or so), then each remaining video's own page.
+function fillInLengths() {
+  fillingLengths ||= (async () => {
+    try {
+      const missing = await getVideosWithoutLength();
+      if (missing.length === 0) return { filled: 0, left: 0 };
+      const lengths = {};
+      const wanted = new Set(missing.map(item => item.videoId));
+      const found = () => missing.filter(item => lengths[item.videoId] !== undefined).length;
+
+      const channels = [...new Set(missing.map(item => item.channelId).filter(Boolean))];
+      await inBatches(channels, 3, async channelId => {
+        const channelUrl = 'https://www.youtube.com/' + channelId.replace(/^\//, '');
+        for (const pageType of ['videos', 'streams']) {
+          const data = await fetchChannelPage(channelUrl, pageType);
+          for (const item of data?.items || []) {
+            if (wanted.has(item.videoId) && item.duration) lengths[item.videoId] = item.duration;
+          }
+        }
+      });
+      console.log(`[vInder] Lengths: ${found()} of ${missing.length} from ${channels.length} channel pages`);
+
+      const remaining = missing.filter(item => lengths[item.videoId] === undefined);
+      const checked = [];
+      await inBatches(remaining.slice(0, LENGTH_PAGES_PER_RUN), 3, async item => {
+        const length = await fetchVideoLength(item.videoId);
+        if (length) lengths[item.videoId] = length;
+        else if (length !== undefined) checked.push(item.videoId); // answered, but no length
+        await randomDelay(200, 500);
+      });
+
+      const filled = await storeLengths(lengths, checked);
+      const left = missing.length - found() - checked.length;
+      console.log(`[vInder] Lengths: ${filled} filled in, ${left} still to look up`);
+      if (filled > 0) {
+        try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+      }
+      return { filled, left };
+    } finally {
+      fillingLengths = null;
+    }
+  })();
+  return fillingLengths;
+}
+
+// A length string, '' or null if YouTube answered without one, undefined if it couldn't be asked
+async function fetchVideoLength(videoId) {
+  try {
+    const response = await fetch('https://www.youtube.com/watch?v=' + encodeURIComponent(videoId), { credentials: 'include' });
+    if (!response.ok) return undefined;
+    return parseVideoLength(await response.text(), videoId);
+  } catch (err) {
+    return undefined;
+  }
+}
+
+// Runs fn over items, `size` at a time
+async function inBatches(items, size, fn) {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) await fn(items[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
+}
+
+// Backup: open the page in a visible tab and read what YouTube draws
 async function scrapeChannelPage(channelUrl, pageType) {
   if (scrapeAborted) return null;
   const url = channelUrl.replace(/\/$/, '') + '/' + pageType;
@@ -353,27 +549,40 @@ async function scrapeChannelPage(channelUrl, pageType) {
 }
 
 async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercents) {
-  const allItems = [];
+  const scraped = [];
+  const pageTypes = ['videos', 'streams'];
+  const fetched = await Promise.all(pageTypes.map(pageType => fetchChannelPage(channel.channelUrl, pageType)));
+  let usedTab = false;
 
-  for (const pageType of ['videos', 'streams']) {
+  for (let k = 0; k < pageTypes.length; k++) {
     if (scrapeAborted) break;
-    const data = await scrapeChannelPage(channel.channelUrl, pageType);
+    let data = fetched[k];
+    if (!data) {
+      usedTab = true;
+      logEntry.tabFallbacks = (logEntry.tabFallbacks || 0) + 1;
+      data = await scrapeChannelPage(channel.channelUrl, pageTypes[k]);
+      await randomDelay(500, 1000);
+    }
     if (data?.items) {
       data.items.forEach(item => {
         item.channelName = channel.channelName;
         item.channelId = channel.channelId;
         item.watchedPercent = Math.max(item.watchedPercent || 0, historyPercents[item.videoId] || 0);
       });
-      allItems.push(...data.items);
+      scraped.push(...data.items);
     }
-    await randomDelay(500, 1000);
   }
+
+  const now = Date.now();
+  const allItems = scraped.map(item => withPublishedAt({ ...item, addedAt: now }));
 
   logEntry.channelsProcessed++;
   console.log(`[vInder] ${channel.channelName}: ${allItems.length} items scraped`);
 
   // Already-queued videos may have been watched since they were added
   await updateWatchedPercents(Object.fromEntries(allItems.map(i => [i.videoId, i.watchedPercent])));
+
+  await updatePublishedDates(allItems);
 
   // Delta detection
   const maxAgeMs = settings.maxAgeDays * 86400000;
@@ -390,9 +599,8 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   for (const item of allItems) {
     if (previousIds.has(item.videoId)) { skipKnown++; continue; }
     if (processedItems[item.videoId] === 'watched' || processedItems[item.videoId] === 'ignored') { skipProcessed++; continue; }
-    const publishedDate = parsePublishedLabel(item.publishedLabel);
-    if (publishedDate && (Date.now() - publishedDate) > maxAgeMs) { skipOld++; continue; }
-    newItems.push({ ...item, addedAt: Date.now() });
+    if (item.publishedAt && now - item.publishedAt > maxAgeMs) { skipOld++; continue; }
+    newItems.push(item);
   }
   console.log(`[vInder] Delta: ${allItems.length} total, ${newItems.length} new, ${skipKnown} known, ${skipProcessed} processed, ${skipOld} old`);
 
@@ -406,13 +614,14 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
 
   await saveSnapshot(channel.channelId, currentIds);
 
+  let added = 0;
   if (newItems.length > 0) {
-    const added = await addToQueue(newItems);
+    added = await addToQueue(newItems);
     logEntry.newItemsFound += added;
     try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
   }
 
-  return newItems.length;
+  return { newCount: added, usedTab };
 }
 
 // --- Main scan ---
@@ -424,15 +633,11 @@ async function runScrape() {
   }
   scrapeInProgress = true;
   scrapeAborted = false;
-  activeScrapeTabs = [];
 
   const logEntry = { timestamp: Date.now(), channelsProcessed: 0, newItemsFound: 0, errors: [], channelResults: [] };
 
-  // Save user's active tab for focus restoration
-  try {
-    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    userTabId = activeTab?.id || null;
-  } catch (e) { userTabId = null; }
+  // Remembered so focus can go back to it if a backup tab ever has to be shown
+  await rememberUserTab();
 
   const scrapeSettings = await getSettings();
   const scrapeAccountName = scrapeSettings.confirmedAccountName || null;
@@ -446,33 +651,13 @@ async function runScrape() {
     logEntry.errors.push(`Watch history: ${err.message}`);
   }
 
-  sendProgress({ phase: 'starting', message: `Opening YouTube${scrapeAccountName ? ` as "${scrapeAccountName}"` : ''}...` });
+  sendProgress({ phase: 'reading_sidebar', message: `Reading subscriptions${scrapeAccountName ? ` for "${scrapeAccountName}"` : ''}...` });
 
   try {
-    // Step 1: Open YouTube (active session — ?authuser doesn't work in extension tabs)
-    const ytTab = await openTab('https://www.youtube.com/');
-    await randomDelay(3000, 4000); // extra wait — account switch needs time to settle
-
-    // Diagnostic: confirm which account actually loaded
-    const diagResult = await chrome.scripting.executeScript({
-      target: { tabId: ytTab.id }, world: 'MAIN',
-      func: () => ({
-        name: window.ytcfg?.get?.('USER_DISPLAY_NAME') || null,
-        idx: window.ytcfg?.get?.('SESSION_INDEX') ?? -1
-      })
-    }).catch(() => [{ result: { name: null, idx: -1 } }]);
-    const diag = diagResult?.[0]?.result || {};
-    sendProgress({ phase: 'reading_sidebar', message: `Tab loaded as: ${diag.name || 'unknown'} (SESSION_INDEX=${diag.idx}) — waiting for sidebar...` });
-    const sidebarOk = await waitForSidebar(ytTab.id);
-    if (!sidebarOk) {
-      logEntry.errors.push('Sidebar did not load');
-      sendProgress({ phase: 'error', message: 'YouTube sidebar did not load' });
-      return;
-    }
-
-    sendProgress({ phase: 'reading_sidebar', message: 'Reading subscriptions...' });
-    const sidebar = await expandAndReadSidebar(ytTab.id);
-    await closeTab(ytTab.id);
+    // Step 1: Which channels have new videos (one background tab)
+    const sidebar = await readSubscriptions(message => sendProgress({ phase: 'reading_sidebar', message }));
+    logEntry.subscriptionsRead = sidebar.method || null;
+    if (sidebar.guideError) logEntry.errors.push(`Read the sidebar instead: ${sidebar.guideError}`);
 
     if (sidebar.error) {
       logEntry.errors.push(sidebar.error);
@@ -487,9 +672,10 @@ async function runScrape() {
     }
 
     console.log(`[vInder] Found ${channels.length} channels with newness dots`);
-    sendProgress({ phase: 'channels_found', message: `Found ${channels.length} channels with new content`, totalChannels: channels.length });
+    const who = sidebar.displayName ? ` (${sidebar.displayName})` : '';
+    sendProgress({ phase: 'channels_found', message: `Found ${channels.length} channels with new content${who}`, totalChannels: channels.length });
 
-    // Step 2: Scrape each channel
+    // Step 2: Scan each channel
     const settings = await getSettings();
     const shuffled = shuffleArray(channels);
 
@@ -497,32 +683,29 @@ async function runScrape() {
       if (scrapeAborted) break;
 
       const channel = shuffled[i];
-      sendProgress({
+      const progress = {
         phase: 'scraping',
-        message: `Scanning ${channel.channelName}`,
         channelsDone: i + 1,
         totalChannels: shuffled.length,
         percent: Math.round(((i + 1) / shuffled.length) * 100)
-      });
+      };
+      sendProgress({ ...progress, message: `Scanning ${channel.channelName}` });
 
+      let usedTab = false;
       try {
-        const newCount = await scrapeChannelAndQueue(channel, logEntry, settings, historyPercents);
-        if (newCount > 0) {
-          sendProgress({
-            phase: 'scraping',
-            message: `+${newCount} new from ${channel.channelName}`,
-            channelsDone: i + 1,
-            totalChannels: shuffled.length,
-            percent: Math.round(((i + 1) / shuffled.length) * 100)
-          });
+        const result = await scrapeChannelAndQueue(channel, logEntry, settings, historyPercents);
+        usedTab = result.usedTab;
+        if (result.newCount > 0) {
+          sendProgress({ ...progress, message: `+${result.newCount} new from ${channel.channelName}` });
         }
       } catch (err) {
         logEntry.errors.push(`${channel.channelName}: ${err.message}`);
         console.error(`[vInder] Error: ${channel.channelName}:`, err);
       }
 
+      // Page reads are two quick requests; keep a human-ish pace between channels
       if (i < shuffled.length - 1 && !scrapeAborted) {
-        await randomDelay(2000, 4000);
+        await (usedTab ? randomDelay(2000, 4000) : randomDelay(800, 1600));
       }
     }
 
@@ -540,8 +723,10 @@ async function runScrape() {
     userTabId = null;
     scrapeInProgress = false;
     await addScrapeLog(logEntry);
+    await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
     console.log('[vInder] Scan complete:', logEntry);
     try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+    fillInLengths().catch(err => console.warn('[vInder] Filling in lengths failed:', err.message));
   }
 }
 
@@ -700,28 +885,31 @@ async function getYouTubeAuth(tabId) {
   return { apiKey, clientVersion, sessionIndex, authHeader: `SAPISIDHASH ${timestamp}_${hash}`, origin };
 }
 
-async function createPlaylist(tabId, auth, name, firstVideoId) {
-  // Fetch must run inside the YouTube tab (MAIN world) so the browser sends session cookies
+// One InnerTube call, made from inside the YouTube tab (MAIN world) so the browser sends
+// the session cookies and the right Origin. Returns { ok, status, text }.
+async function innerTubeRequest(tabId, auth, endpoint, payload) {
   const results = await chrome.scripting.executeScript({
     target: { tabId },
     world: 'MAIN',
-    func: async (auth, name, firstVideoId) => {
+    func: async (auth, endpoint, payload) => {
       try {
         // Start from YouTube's captured headers (preserves X-Goog-PageId and other brand-account
         // routing headers), then override with freshly computed values for our request.
         const headers = {};
-        if (auth.capturedHeaders) {
-          for (const h of auth.capturedHeaders) {
-            const lname = h.name.toLowerCase();
-            if (lname === 'content-type' || lname === 'content-length' || lname === 'authorization') continue;
-            headers[h.name] = h.value;
-          }
+        for (const h of auth.capturedHeaders || []) {
+          const lname = h.name.toLowerCase();
+          if (lname === 'content-type' || lname === 'content-length' || lname === 'authorization') continue;
+          headers[h.name] = h.value;
         }
+        // Header names are case-insensitive; a second spelling would be sent joined to the first
+        const has = name => Object.keys(headers).some(k => k.toLowerCase() === name.toLowerCase());
         headers['Content-Type'] = 'application/json; charset=UTF-8';
         headers['Authorization'] = auth.authHeader;
-        if (!headers['X-Origin']) headers['X-Origin'] = auth.origin;
-        if (!headers['X-Youtube-Client-Name']) headers['X-Youtube-Client-Name'] = '1';
-        if (!headers['X-Youtube-Client-Version']) headers['X-Youtube-Client-Version'] = auth.clientVersion;
+        if (!has('X-Origin')) headers['X-Origin'] = auth.origin;
+        if (!has('X-Youtube-Client-Name')) headers['X-Youtube-Client-Name'] = '1';
+        if (!has('X-Youtube-Client-Version')) headers['X-Youtube-Client-Version'] = auth.clientVersion;
+        if (!has('X-Goog-AuthUser')) headers['X-Goog-AuthUser'] = String(auth.sessionIndex ?? 0);
+        if (!has('X-Goog-PageId') && auth.delegatedSessionId) headers['X-Goog-PageId'] = auth.delegatedSessionId;
         // Prefer the context captured from YouTube's own page requests (most accurate for brand
         // accounts); fall back to ytcfg-derived context or a plain client-only context.
         const userCtx = auth.userContext
@@ -731,78 +919,36 @@ async function createPlaylist(tabId, auth, name, firstVideoId) {
           ...(userCtx ? { user: userCtx } : {})
         };
         const response = await fetch(
-          `https://www.youtube.com/youtubei/v1/playlist/create?prettyPrint=false&key=${auth.apiKey}`,
-          {
-            method: 'POST',
-            credentials: 'include',
-            headers,
-            body: JSON.stringify({
-              context,
-              title: name,
-              privacyStatus: 'UNLISTED',
-              videoIds: firstVideoId ? [firstVideoId] : undefined
-            })
-          }
+          `https://www.youtube.com/youtubei/v1/${endpoint}?prettyPrint=false&key=${auth.apiKey}`,
+          { method: 'POST', credentials: 'include', headers, body: JSON.stringify({ context, ...payload }) }
         );
-        const text = await response.text();
-        const idMatch = text.match(/"playlistId":"([^"]+)"/);
-        return { ok: response.ok, status: response.status, playlistId: idMatch?.[1] || null, raw: text.substring(0, 400) };
+        return { ok: response.ok, status: response.status, text: await response.text() };
       } catch (e) {
-        return { ok: false, status: 0, playlistId: null, raw: e.message };
+        return { ok: false, status: 0, text: e.message };
       }
     },
-    args: [auth, name, firstVideoId]
+    args: [auth, endpoint, payload]
   });
   return results?.[0]?.result || null;
 }
 
-async function addVideoToPlaylistAPI(tabId, auth, playlistId, videoId) {
-  const results = await chrome.scripting.executeScript({
-    target: { tabId },
-    world: 'MAIN',
-    func: async (auth, playlistId, videoId) => {
-      try {
-        const headers = {};
-        if (auth.capturedHeaders) {
-          for (const h of auth.capturedHeaders) {
-            const lname = h.name.toLowerCase();
-            if (lname === 'content-type' || lname === 'content-length' || lname === 'authorization') continue;
-            headers[h.name] = h.value;
-          }
-        }
-        headers['Content-Type'] = 'application/json; charset=UTF-8';
-        headers['Authorization'] = auth.authHeader;
-        if (!headers['X-Origin']) headers['X-Origin'] = auth.origin;
-        if (!headers['X-Youtube-Client-Name']) headers['X-Youtube-Client-Name'] = '1';
-        if (!headers['X-Youtube-Client-Version']) headers['X-Youtube-Client-Version'] = auth.clientVersion;
-        const userCtx = auth.userContext
-          || (auth.delegatedSessionId ? { onBehalfOfUser: auth.delegatedSessionId } : null);
-        const context = auth.innerTubeContext || {
-          client: { clientName: 'WEB', clientVersion: auth.clientVersion },
-          ...(userCtx ? { user: userCtx } : {})
-        };
-        const response = await fetch(
-          `https://www.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false&key=${auth.apiKey}`,
-          {
-            method: 'POST',
-            credentials: 'include',
-            headers,
-            body: JSON.stringify({
-              context,
-              playlistId,
-              actions: [{ action: 'ACTION_ADD_VIDEO', addedVideoId: videoId }]
-            })
-          }
-        );
-        const text = await response.text();
-        return { ok: response.ok, status: response.status, raw: text.substring(0, 200) };
-      } catch (e) {
-        return { ok: false, status: 0, raw: e.message };
-      }
-    },
-    args: [auth, playlistId, videoId]
+async function createPlaylist(tabId, auth, name, firstVideoId) {
+  const res = await innerTubeRequest(tabId, auth, 'playlist/create', {
+    title: name,
+    privacyStatus: 'UNLISTED',
+    videoIds: firstVideoId ? [firstVideoId] : undefined
   });
-  return results?.[0]?.result || null;
+  if (!res) return null;
+  const idMatch = res.text.match(/"playlistId":"([^"]+)"/);
+  return { ok: res.ok, status: res.status, playlistId: idMatch?.[1] || null, raw: res.text.substring(0, 400) };
+}
+
+async function addVideoToPlaylistAPI(tabId, auth, playlistId, videoId) {
+  const res = await innerTubeRequest(tabId, auth, 'browse/edit_playlist', {
+    playlistId,
+    actions: [{ action: 'ACTION_ADD_VIDEO', addedVideoId: videoId }]
+  });
+  return res ? { ok: res.ok, status: res.status, raw: res.text.substring(0, 200) } : null;
 }
 
 async function pushToYouTubePlaylist(videos, playlistName) {
@@ -818,54 +964,26 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     const confirmedName = settings0.confirmedAccountName || null;
     sendPushProgress({ phase: 'starting', message: `Connecting to YouTube${confirmedName ? ` as "${confirmedName}"` : ''}...` });
 
-    // Create the tab first so we have its ID before the page makes any InnerTube requests.
-    // We can't use openTab() here because it awaits status='complete' — by then the initial
-    // requests are already done. Instead we grab the ID from the create callback immediately,
-    // set up the tab-filtered webRequest listener, then wait for load completion separately.
-    const { earlyTabId, loadPromise } = await new Promise((resolve, reject) => {
-      chrome.tabs.create({ url: 'https://www.youtube.com/', active: true }, (tab) => {
-        if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
-        activeScrapeTabs.push(tab.id);
-        const lp = new Promise((res) => {
-          const onUpdated = (tabId, changeInfo) => {
-            if (tabId === tab.id && changeInfo.status === 'complete') {
-              chrome.tabs.onUpdated.removeListener(onUpdated);
-              res(tab);
-            }
-          };
-          chrome.tabs.onUpdated.addListener(onUpdated);
-        });
-        resolve({ earlyTabId: tab.id, loadPromise: lp });
-      });
-    });
-    ytTab = { id: earlyTabId };
-
-    // Both listeners filtered to our specific tab, started before the page loads so they
-    // catch the InnerTube requests YouTube fires during initial page load.
-    const headersPromise = captureYouTubeHeaders(earlyTabId);
-    const contextPromise = captureYouTubeInnerTubeContext(earlyTabId);
-
-    // Wait for the page to fully load, then let it settle
-    ytTab = await loadPromise;
-    await randomDelay(1500, 2000);
-
-    // Collect both captures — should have fired during page load
-    const capturedHeaders = await Promise.race([headersPromise, new Promise(r => setTimeout(() => r(null), 1000))]);
-    const capturedContext = await Promise.race([contextPromise,  new Promise(r => setTimeout(() => r(null), 500))]);
+    // Opened in the background with listeners in place before it loads, to catch the
+    // headers/context of YouTube's own InnerTube requests (brand-account routing).
+    const session = await openYouTubeSession({ list: pushTabs });
+    ytTab = session.tab;
+    if (!session.capturedHeaders) {
+      // Nothing captured in the background: show the tab and load it again (the old way),
+      // rather than risk adding to the wrong channel's playlists
+      sendPushProgress({ phase: 'starting', message: 'Connecting to YouTube (showing the tab)...' });
+      await rememberUserTab();
+      await recaptureVisible(session);
+    }
+    const capturedHeaders = session.capturedHeaders;
+    const capturedContext = session.capturedContext;
 
     // Get auth credentials
-    const auth = await getYouTubeAuth(ytTab.id);
+    const auth = await sessionAuth(session);
     if (!auth) {
       sendPushProgress({ phase: 'error', message: 'Could not get YouTube auth — are you logged in?' });
       return { error: 'Auth failed' };
     }
-
-    if (capturedHeaders) {
-      auth.capturedHeaders = capturedHeaders;
-      const authUserHdr = capturedHeaders.find(h => h.name.toLowerCase() === 'x-goog-authuser');
-      if (authUserHdr?.value !== undefined) auth.authUser = authUserHdr.value;
-    }
-    if (capturedContext) auth.innerTubeContext = capturedContext;
 
     const pageIdHdr = capturedHeaders?.find(h => h.name.toLowerCase() === 'x-goog-pageid');
     const diagParts = [
@@ -916,13 +1034,8 @@ async function pushToYouTubePlaylist(videos, playlistName) {
 
       // Refresh auth every 10 videos — preserve captured headers/context from initial page load
       if (i > 0 && i % 10 === 0) {
-        const freshAuth = await getYouTubeAuth(ytTab.id);
-        if (freshAuth) {
-          freshAuth.capturedHeaders = currentAuth.capturedHeaders;
-          freshAuth.innerTubeContext = currentAuth.innerTubeContext;
-          freshAuth.authUser = currentAuth.authUser;
-          currentAuth = freshAuth;
-        }
+        const freshAuth = await sessionAuth(session);
+        if (freshAuth) currentAuth = freshAuth;
       }
 
       sendPushProgress({
@@ -940,11 +1053,8 @@ async function pushToYouTubePlaylist(videos, playlistName) {
         } else {
           // If auth expired (401/403), refresh and retry once — preserve captures
           if (result?.status === 401 || result?.status === 403) {
-            const retryAuth = await getYouTubeAuth(ytTab.id);
+            const retryAuth = await sessionAuth(session);
             if (retryAuth) {
-              retryAuth.capturedHeaders = currentAuth.capturedHeaders;
-              retryAuth.innerTubeContext = currentAuth.innerTubeContext;
-              retryAuth.authUser = currentAuth.authUser;
               currentAuth = retryAuth;
               const retry = await addVideoToPlaylistAPI(ytTab.id, currentAuth, playlistId, video.videoId);
               if (retry?.ok) { results.saved++; continue; }
@@ -994,9 +1104,7 @@ async function runDiagnostics() {
   const fail = (l, v) => results.push({ status: 'fail', label: l, value: v });
   const warn = (l, v) => results.push({ status: 'warn', label: l, value: v });
   let tab;
-
-  const diagSettings = await getSettings();
-  const diagAuthuser = diagSettings.accountIndex ?? 0;
+  await rememberUserTab();
 
   try {
     // Watch history (doesn't need a tab)
@@ -1007,88 +1115,77 @@ async function runDiagnostics() {
       fail('Watch history', err.message);
     }
 
-    // Test 1: Open YouTube
-    tab = await openTab(`https://www.youtube.com/?authuser=${diagAuthuser}`);
+    // Subscriptions, read the way a scan reads them (one background tab)
+    let channels = [];
+    try {
+      const subs = await readSubscriptions();
+      if (subs.error) {
+        fail('Subscriptions', subs.error);
+      } else {
+        channels = subs.channels;
+        const live = channels.filter(c => c.isLiveChannel).length;
+        const counts = `${channels.length - live} new + ${live} live`;
+        subs.method === 'guide'
+          ? pass('Subscriptions', `${counts} of ${subs.totalEntries}${subs.displayName ? ` for ${subs.displayName}` : ''}, read in the background`)
+          : warn('Subscriptions', `${counts}, read from the visible sidebar because ${subs.guideError}`);
+      }
+    } catch (err) {
+      fail('Subscriptions', err.message);
+    }
+
+    // A channel page, read without a tab
+    const testUrl = channels[0]?.channelUrl || 'https://www.youtube.com/@YouTube';
+    const page = await fetchChannelPage(testUrl, 'videos');
+    if (page?.items.length) {
+      const first = page.items[0];
+      pass('Channel read (no tab)', `${page.items.length} videos, newest "${first.title.substring(0, 40)}" (${first.publishedLabel || 'live'})`);
+    } else {
+      fail('Channel read (no tab)', page ? 'No videos found' : 'Page could not be read, so scans will open visible tabs');
+    }
+
+    // Backups, used only if the reads above stop working: what YouTube draws in a visible tab
+    tab = await openTab('https://www.youtube.com/');
+    await randomDelay(2000, 3000);
+    const sidebarOk = await waitForSidebar(tab.id);
+    if (!sidebarOk) {
+      fail('Backup: sidebar', 'Not found after 15s');
+    } else {
+      const sidebar = await expandAndReadSidebar(tab.id);
+      sidebar.error
+        ? fail('Backup: sidebar', sidebar.error)
+        : pass('Backup: sidebar', `${sidebar.channels.length} channels with new videos`);
+    }
+
+    await closeTab(tab.id);
+    tab = await openTab(testUrl + '/videos');
     await randomDelay(2000, 3000);
 
-    const sidebarOk = await waitForSidebar(tab.id);
-    sidebarOk ? pass('Sidebar loads', 'Found') : fail('Sidebar loads', 'Not found after 15s');
-
-    if (sidebarOk) {
-      // Test 2: Read subscriptions
-      const sidebar = await expandAndReadSidebar(tab.id);
-      if (sidebar.error) {
-        fail('Subscriptions', sidebar.error);
-      } else {
-        const liveCount = sidebar.channels.filter(c => c.isLiveChannel).length;
-        const dotCount = sidebar.channels.length - liveCount;
-        pass('Subscriptions', `${dotCount} new + ${liveCount} live = ${sidebar.channels.length} channels`);
-
-        if (sidebar.channels.length > 0) {
-          // Test 3: Scrape a channel
-          const testCh = sidebar.channels[0];
-          await closeTab(tab.id);
-          tab = await openTab(testCh.channelUrl + '/videos');
-          await randomDelay(2000, 3000);
-
-          // Test 4: Video renderers
-          const rResult = await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: () => document.querySelectorAll('ytd-rich-item-renderer').length
-          });
-          const rCount = rResult?.[0]?.result || 0;
-          rCount > 0 ? pass('Video renderers', `${rCount} found`) : fail('Video renderers', '0 found');
-
-          // Test 5: Title selector
-          const tResult = await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: () => {
-              const el = document.querySelector('ytd-rich-item-renderer');
-              if (!el) return null;
-              const a = el.querySelector('a.ytLockupMetadataViewModelTitle') || el.querySelector('a#video-title-link');
-              return a ? { title: a.textContent.trim().substring(0, 40), href: a.getAttribute('href') } : null;
-            }
-          });
-          const tData = tResult?.[0]?.result;
-          tData ? pass('Title selector', `"${tData.title}"`) : fail('Title selector', 'Not matched');
-
-          if (tData?.href) {
-            const vidMatch = tData.href.match(/[?&]v=([^&]+)/);
-            vidMatch ? pass('Video URL', vidMatch[1]) : fail('Video URL', 'No video ID in href');
-          }
-
-          // Test 6: Metadata selector
-          const mResult = await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: () => {
-              const el = document.querySelector('ytd-rich-item-renderer');
-              if (!el) return null;
-              const m = el.querySelector('.ytContentMetadataViewModelMediumText') || el.querySelector('#metadata-line span:last-child');
-              return m ? m.textContent.trim().substring(0, 50) : null;
-            }
-          });
-          mResult?.[0]?.result ? pass('Metadata', mResult[0].result) : fail('Metadata', 'Not found');
-
-          // Test 7: Full scraper
-          const scraperResult = await injectScraper(tab.id);
-          if (scraperResult?.items?.length > 0) {
-            pass('Full scraper', `${scraperResult.items.length} videos extracted`);
-          } else {
-            fail('Full scraper', `${scraperResult?.items?.length || 0} items`);
-          }
-        }
+    const tResult = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const el = document.querySelector('ytd-rich-item-renderer');
+        if (!el) return null;
+        const a = el.querySelector('a.ytLockupMetadataViewModelTitle') || el.querySelector('a#video-title-link');
+        return {
+          count: document.querySelectorAll('ytd-rich-item-renderer').length,
+          title: a ? a.textContent.trim().substring(0, 40) : null
+        };
       }
-    }
+    });
+    const tData = tResult?.[0]?.result;
+    tData?.title
+      ? pass('Backup: channel page', `${tData.count} videos drawn, first "${tData.title}"`)
+      : fail('Backup: channel page', tData ? 'Title not matched' : 'No videos drawn');
+
+    const scraperResult = await injectScraper(tab.id);
+    scraperResult?.items?.length > 0
+      ? pass('Backup: scraper', `${scraperResult.items.length} videos extracted`)
+      : fail('Backup: scraper', `${scraperResult?.items?.length || 0} items`);
   } catch (err) {
     fail('Error', err.message);
   } finally {
-    if (tab) {
-      try { await chrome.tabs.remove(tab.id); } catch (e) {}
-      activeScrapeTabs = activeScrapeTabs.filter(id => id !== tab.id);
-    }
-    if (userTabId) {
-      try { await chrome.tabs.update(userTabId, { active: true }); } catch (e) {}
-    }
+    if (tab) await closeTab(tab.id);
+    userTabId = null;
   }
 
   return { results, passed: results.every(r => r.status !== 'fail') };
@@ -1096,8 +1193,16 @@ async function runDiagnostics() {
 
 // --- Lifecycle ---
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener(async () => {
+  await storePublishedDates();
+  await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
   console.log('[vInder] Installed — use Scan button to run');
+  fillInLengths().catch(err => console.warn('[vInder] Filling in lengths failed:', err.message));
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
+  fillInLengths().catch(err => console.warn('[vInder] Filling in lengths failed:', err.message));
 });
 
 chrome.action.onClicked.addListener(async (tab) => {
@@ -1132,9 +1237,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.action === 'STOP_PUSH') {
     pushAborted = true;
-    forceCloseAllScrapeTabs();
+    closeTabs([...pushTabs]);
     sendResponse({ success: true });
     return false;
+  }
+  if (message.action === 'TIDY_DATA') {
+    (async () => {
+      const tidied = await reconcileData();
+      const lengths = await fillInLengths().catch(err => ({ error: err.message }));
+      return { ...tidied, lengths };
+    })().then(r => sendResponse(r)).catch(e => sendResponse({ error: e.message }));
+    return true;
   }
   if (message.action === 'RUN_DIAGNOSTICS') {
     runDiagnostics().then(r => sendResponse(r)).catch(e => sendResponse({ results: [{ status: 'fail', label: 'Error', value: e.message }], passed: false }));
@@ -1172,6 +1285,7 @@ async function detectYouTubeAccounts() {
   // Open ONE tab (active YouTube session) and read all accounts from the Switch Account menu.
   // ?authuser=N probing is unreliable in Chrome extension tabs — all URLs open as the active session.
   let tab = null;
+  await rememberUserTab();
   try {
     tab = await openTab('https://www.youtube.com/');
     await randomDelay(2500, 3000);

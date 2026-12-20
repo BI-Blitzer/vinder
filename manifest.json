@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "vInder",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Swipe through new videos from your YouTube subscriptions",
   "permissions": [
     "tabs",

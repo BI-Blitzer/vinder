@@ -107,10 +107,12 @@
         : metaOld?.textContent?.trim() || '';
       const { publishedLabel, isStreamed, isLive } = parseMetaText(rawMeta);
 
-      // Duration / LIVE badge
-      const badgeEl = el.querySelector('.ytBadgeShapeText');
-      const badgeText = badgeEl ? badgeEl.textContent.trim() : '';
-      const badgeIsLive = /^LIVE$/i.test(badgeText);
+      // Length / LIVE badges on the thumbnail
+      const badgeTexts = [...el.querySelectorAll('.ytBadgeShapeText, .badge-shape-wiz__text, ytd-thumbnail-overlay-time-status-renderer #text')]
+        .map(b => b.textContent.trim());
+      const badgeIsLive = badgeTexts.some(t => /^LIVE$/i.test(t));
+      const duration = badgeIsLive || isLive ? ''
+        : badgeTexts.find(t => /^\d{1,3}(:\d{2}){1,2}$/.test(t)) || '';
 
       // Watched progress bar: current layout first, then the two older ones
       const progressEl = el.querySelector(
@@ -133,7 +135,8 @@
         url: `https://www.youtube.com/watch?v=${videoIdMatch[1]}`,
         type,
         isLive: badgeIsLive || isLive,
-        watchedPercent
+        watchedPercent,
+        duration
       });
     });
 

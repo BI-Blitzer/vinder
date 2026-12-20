@@ -81,6 +81,13 @@
       border-color: #666;
     }
 
+    .btn-icon.listening,
+    .btn-icon.listening:hover {
+      background: #ff4444;
+      border-color: #ff4444;
+      color: #fff;
+    }
+
     .btn-run {
       background: #282828;
       border: 1px solid #444;
@@ -200,6 +207,27 @@
       background: #ff0000;
       color: white;
       animation: pulse 2s ease-in-out infinite;
+    }
+
+    /* Video length, bottom right like on YouTube */
+    .duration-badge {
+      position: absolute;
+      right: 8px;
+      bottom: 8px;
+      background: rgba(0, 0, 0, 0.8);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .duration-badge.small {
+      right: 3px;
+      bottom: 4px;
+      font-size: 10px;
+      padding: 0 3px;
+      border-radius: 3px;
     }
 
     .watched-badge {
@@ -599,6 +627,27 @@
       white-space: nowrap;
     }
 
+    .diag-note {
+      padding: 4px 0 6px 22px;
+      font-size: 11px;
+      color: #999;
+      border-bottom: 1px solid #222;
+    }
+
+    .voice-test-live { margin-bottom: 8px; }
+    .voice-test-prompt { font-size: 18px; font-weight: 600; color: #fff; }
+    .voice-test-hint { font-size: 12px; color: #ccc; min-height: 3em; margin-top: 4px; }
+
+    .voice-test-meter {
+      height: 6px;
+      margin: 8px 0;
+      border-radius: 3px;
+      background: #333;
+      overflow: hidden;
+    }
+
+    .voice-test-meter div { height: 100%; width: 0; background: #44bb44; }
+
     .diag-pass { color: #44bb44; }
     .diag-fail { color: #ff4444; }
     .diag-warn { color: #ffaa44; }
@@ -615,6 +664,12 @@
       background: rgba(68, 187, 68, 0.1);
       color: #44bb44;
       border: 1px solid rgba(68, 187, 68, 0.3);
+    }
+
+    .diag-summary.warn {
+      background: rgba(255, 170, 68, 0.1);
+      color: #ffaa44;
+      border: 1px solid rgba(255, 170, 68, 0.3);
     }
 
     .diag-summary.fail {
@@ -917,6 +972,33 @@
       cursor: pointer;
     }
 
+    .queue-list-age:not(:empty)::before {
+      content: ' · ';
+    }
+
+    .voice-bar {
+      padding: 8px 12px;
+      background: #282828;
+      border-top: 1px solid #444;
+      font-size: 13px;
+      text-align: center;
+    }
+    .voice-heading { font-size: 11px; color: #aaa; margin-bottom: 5px; }
+    .voice-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 5px; }
+    .voice-chip {
+      display: inline-flex; gap: 5px; align-items: baseline;
+      background: #1a1a1a; border: 1px solid #444; border-radius: 12px;
+      padding: 2px 8px; font-size: 12px; white-space: nowrap;
+    }
+    .voice-chip-action { font-weight: 600; color: #ccc; }
+    .voice-chip-words { color: #fff; }
+    .voice-heard { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .voice-heard-detail { color: #aaa; }
+    .voice-commands { width: 100%; border-collapse: collapse; font-size: 12px; margin: 6px 0 10px; }
+    .voice-commands td { padding: 4px 6px; border-bottom: 1px solid #2a2a2a; color: #ccc; vertical-align: top; }
+    .voice-commands td.voice-say { color: #fff; white-space: nowrap; }
+    .voice-untaught { display: block; color: #777; font-size: 11px; }
+
     .hidden {
       display: none !important;
     }
@@ -933,6 +1015,9 @@
       <button class="btn-run" id="btnRunNow" title="Run scrape now">Scan</button>
       <button class="btn-icon" id="btnListView" title="Queue list">&#9776;</button>
       <button class="btn-icon" id="btnWatchLater" title="Watch Later" style="font-size:14px">&#9654;</button>
+      <button class="btn-icon" id="btnVoice" title="Voice: hold to talk, click to switch on or off" aria-label="Voice control" aria-pressed="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" fill="currentColor"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg>
+      </button>
       <button class="btn-icon" id="btnSettings" title="Settings">&#9881;</button>
     </div>
   </div>
@@ -954,6 +1039,7 @@
         <img id="cardThumbnail" src="" alt="thumbnail">
         <span class="type-badge" id="cardTypeBadge"></span>
         <span class="watched-badge" id="cardWatchedBadge" style="display:none">WATCHED</span>
+        <span class="duration-badge" id="cardDuration" hidden></span>
         <div class="watched-progress" id="cardProgress" style="width:0%"></div>
       </div>
       <div class="card-info">
@@ -978,8 +1064,8 @@
   <div class="actions hidden" id="actionsBar">
     <button class="btn-action btn-undo" id="btnUndo" title="Undo last action">&#8617;</button>
     <button class="btn-action btn-ignore" id="btnIgnore" title="Ignore — never show again">&#10060;</button>
-    <button class="btn-action btn-skip" id="btnSkip" title="Skip — show again next session">&#9193;</button>
-    <button class="btn-action btn-watch" id="btnWatch" title="Watch — open in new tab">&#9989;</button>
+    <button class="btn-action btn-skip" id="btnSkip" title="Skip — come back to it later">&#9193;</button>
+    <button class="btn-action btn-watch" id="btnWatch" title="Watch — add to Watch Later">&#9989;</button>
   </div>
 
   <!-- Queue list view -->
@@ -1043,6 +1129,9 @@
     <button id="btnUndoBar">Undo</button>
   </div>
 
+  <!-- What voice control is doing -->
+  <div class="voice-bar hidden" id="voiceBar" role="status"></div>
+
   <!-- Footer -->
   <div class="footer" id="footer">
     <span id="footerText">0 items remaining</span>
@@ -1058,6 +1147,7 @@
     <div class="hotkey-item"><span class="hotkey-key">Shift &larr;</span><span style="color:#ff4444">Ignore channel</span></div>
     <div class="hotkey-item"><span class="hotkey-key">L</span><span>List</span></div>
     <div class="hotkey-item"><span class="hotkey-key">C</span><span>Clear</span></div>
+    <div class="hotkey-item"><span class="hotkey-key">V</span><span>Voice (hold or tap; words in Settings)</span></div>
   </div>
 
   <!-- Settings panel (toggles over card view) -->
@@ -1099,6 +1189,13 @@
         Hide videos I've already watched (90% or more)
       </label>
     </div>
+    <div class="setting-group">
+      <label>Voice control</label>
+      <span style="font-size: 11px; color: #888; display: block; margin-bottom: 2px;">Hold V (or the mic button) and say a word, or tap it to keep listening. Each word does the same as a card button:</span>
+      <table class="voice-commands" id="voiceCommandList" aria-label="Voice commands"></table>
+      <button class="btn-primary" id="btnTeachWords" style="font-size: 13px; padding: 8px 16px;">Teach "skip" and "undo"</button>
+      <span style="font-size: 11px; color: #888; display: block; margin-top: 6px;">Say each word a few times so you can use them instead of "down" and "up"</span>
+    </div>
     <div class="log-section">
       <h3>Push log</h3>
       <div id="pushLogContainer">
@@ -1115,8 +1212,28 @@
     </div>
     <div class="diag-section">
       <h3>Diagnostics</h3>
-      <button class="btn-primary" id="btnRunDiag" style="margin-bottom: 12px; font-size: 13px; padding: 8px 16px;">Run Selector Test</button>
+      <button class="btn-primary" id="btnRunDiag" style="margin-bottom: 6px; font-size: 13px; padding: 8px 16px;">Run YouTube Test</button>
+      <span style="font-size: 11px; color: #888; display: block; margin-bottom: 12px;">Checks that subscriptions and channels can be read in the background, then tests the visible-tab backups.</span>
       <div id="diagResults"></div>
+      <div style="margin-top: 16px;">
+        <button class="btn-primary" id="btnTidyData" style="margin-bottom: 6px; font-size: 13px; padding: 8px 16px;">Tidy Up Stored Data</button>
+        <span style="font-size: 11px; color: #888; display: block; margin-bottom: 12px;" id="tidyResult">Removes duplicates and records nothing needs any more, and looks up lengths for videos saved without one. Runs by itself after each scan; videos waiting for review are never removed.</span>
+      </div>
+      <div style="margin-top: 16px;">
+        <button class="btn-primary" id="btnVoiceTest" style="margin-bottom: 6px; font-size: 13px; padding: 8px 16px;">Run Voice Test</button>
+        <span style="font-size: 11px; color: #888; display: block; margin-bottom: 12px;">Checks your microphone, then asks you to say each command. Your queue isn't changed.</span>
+        <div class="voice-test-live hidden" id="voiceTestLive">
+          <div role="status">
+            <div class="voice-test-prompt" id="voiceTestPrompt"></div>
+            <div class="voice-test-meter" aria-hidden="true"><div id="voiceTestLevel"></div></div>
+            <div class="voice-test-hint" id="voiceTestHint"></div>
+          </div>
+          <button class="btn-link hidden" id="btnVoiceTestNext" style="margin-left: 0;">Skip this word</button>
+        </div>
+        <div id="voiceTestResults"></div>
+        <button class="btn-primary hidden" id="btnVoiceTestAllow" style="margin-top: 10px; font-size: 13px; padding: 8px 16px;">Allow microphone</button>
+        <div class="diag-summary hidden" id="voiceTestSummary" role="status"></div>
+      </div>
     </div>
     <div class="diag-section">
       <h3>Data</h3>
@@ -1126,6 +1243,10 @@
   </div>
 
   <script src="storage.js"></script>
+  <script src="voice/voice-core.js"></script>
+  <script src="voice/voice-engine.js"></script>
+  <script src="voice/voice.js"></script>
+  <script src="voice/voice-test.js"></script>
   <script src="side-panel.js"></script>
 </body>
 </html>
