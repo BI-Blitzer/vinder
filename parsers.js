@@ -187,21 +187,35 @@ function parseGuide(json) {
   };
 }
 
-// A playlist's page from /youtubei/v1/browse. missing: YouTube says it doesn't exist (any more).
-// videoIds: the videos on its first page, without YouTube's suggestions below them.
+// One page of a playlist from /youtubei/v1/browse. missing: YouTube says it doesn't exist
+// (any more). videoIds: the playlist's own videos on this page, without YouTube's suggestions
+// below them. next: token for the page after this one, or null at the end.
 function parsePlaylist(json, playlistId) {
   const missing = !json?.contents && (json?.alerts || []).some(a => a.alertRenderer?.type === 'ERROR');
   const videoIds = new Set();
+  let next = null;
+  // A lockup holds several links to its video; only the one for the row itself names the playlist
+  const videoIn = (node) => {
+    const lockup = node?.lockupViewModel;
+    return node?.playlistVideoRenderer?.videoId
+      || (lockup?.contentId && findKey(lockup.rendererContext, 'watchEndpoint')?.playlistId === playlistId && lockup.contentId)
+      || null;
+  };
   const visit = (node, depth) => {
     if (!node || typeof node !== 'object' || depth > 25) return;
-    const lockup = node.lockupViewModel;
-    const videoId = node.playlistVideoRenderer?.videoId
-      || (lockup?.contentId && findKey(lockup, 'watchEndpoint')?.playlistId === playlistId && lockup.contentId);
-    if (videoId) { videoIds.add(videoId); return; }
-    Object.values(node).forEach(child => visit(child, depth + 1));
+    const children = Object.values(node);
+    const videos = children.map(videoIn).filter(Boolean);
+    videos.forEach(id => videoIds.add(id));
+    if (videos.length) {
+      // The suggestions have a "more" of their own, so only take the one listed with the videos
+      const more = children.find(c => c?.continuationItemViewModel || c?.continuationItemRenderer);
+      next = findKey(more, 'continuationCommand') && findKey(more, 'token') || next;
+    }
+    children.forEach(child => { if (!videoIn(child)) visit(child, depth + 1); });
   };
-  visit(json?.contents, 0);
-  return { missing, videoIds };
+  // Pages after the first come as items to append
+  visit(json?.onResponseReceivedActions || json?.contents, 0);
+  return { missing, videoIds, next };
 }
 
 if (typeof module !== 'undefined') {

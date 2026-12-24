@@ -141,8 +141,13 @@ async function start() {
 
   mic = opened;
   mic.feed.port.onmessage = ({ data }) => {
-    const clip = opened.finder.push(data);
+    const { finder } = opened;
+    finder.tooLong = false;
+    const clip = finder.push(data);
     if (clip) hear(clip);
+    else if (finder.tooLong && currentWord()) {
+      say(`That went on too long for one word. Say just "${currentWord()}", a little quicker, then pause.`);
+    }
   };
   mic.stream.getAudioTracks()[0].onended = () => {
     if (mic === opened) stop('Microphone disconnected.');

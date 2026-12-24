@@ -16,7 +16,7 @@
   const MIN_LEVEL_DB = -52;
   const END_HOPS = 11;              // ~255 ms of silence ends a word
   const MIN_WORD_HOPS = 5;
-  const MAX_WORD_HOPS = 40;         // ~930 ms; anything longer is talking
+  const MAX_WORD_HOPS = 56;         // ~1.3 s; anything longer is talking
   const KEEP_HOPS = 130;            // ~3 s of history
   const WARM_UP_HOPS = 10;
   const HISS = 0.0006;
@@ -32,6 +32,7 @@
       this.zeros = 0;
       this.word = null;             // { length, pause } while sound is going on
       this.quiet = 0;
+      this.tooLong = false;         // the last sound went on too long to be one word
     }
 
     // Feed HOP samples. Returns a WINDOW-long clip when a lone word just ended.
@@ -83,12 +84,14 @@
       const quiet = this.quiet;
       this.word = null;
       this.quiet = 0;
-      if (!word || word.length < MIN_WORD_HOPS || word.length > MAX_WORD_HOPS) return null;
+      this.tooLong = !!word && word.length > MAX_WORD_HOPS;
+      if (!word || word.length < MIN_WORD_HOPS || this.tooLong) return null;
       if (word.pause < this.pauseHops) return null;
       return this.clip(word.length, quiet);
     }
 
-    // The word centred in a model-sized window, padded with room sound.
+    // The word centred in a model-sized window, padded with room sound. A word longer
+    // than the window loses a little at both ends.
     clip(length, quiet) {
       const hopsNeeded = WINDOW / HOP;
       const end = this.hops.length - quiet + Math.ceil((hopsNeeded - length) / 2);

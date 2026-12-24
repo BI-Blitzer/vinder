@@ -18,6 +18,8 @@ Swipe through new videos from your YouTube subscriptions. Tinder-style — watch
 
 ## What's new in 1.2
 
+**1.2.1:** videos already in your playlist are now recognised, however long the playlist is (1.2.0 could add them again). Voice control accepts words said more slowly, and the teaching page tells you when a word went on too long.
+
 - **One playlist for every push**, instead of a new one each time
 - **Favourite channels** (`F`) come first in the queue and in scans
 - **Mute a channel** (`M`) without unsubscribing
@@ -90,7 +92,7 @@ Both channel lists are in **Settings**, where you can remove a channel from eith
 
 The first push creates a playlist with the name set in **Settings**, and later pushes add to it. vInder keeps a separate one for each YouTube channel you push from. To begin another, click **Start a new one** in Settings or change the playlist name. If you delete the playlist on YouTube, the next push creates a new one.
 
-vInder checks the first page of the playlist (about 100 videos) for ones that are already there, so a video further down a long playlist could be added again.
+Before adding anything, vInder reads the whole playlist to see what's already there; a long one takes a few seconds. If YouTube doesn't return all of it, the push still goes ahead and the **Push log** in Settings says that some videos may be added twice.
 
 ## Backup
 

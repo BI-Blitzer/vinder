@@ -946,14 +946,33 @@ async function createPlaylist(tabId, auth, name, firstVideoId) {
   return { ok: res.ok, status: res.status, playlistId: idMatch?.[1] || null, raw: res.text.substring(0, 400) };
 }
 
-// Only a clear "it doesn't exist" counts as missing; if the check itself fails, adding
-// the first video shows whether the playlist still works
+const MAX_PLAYLIST_PAGES = 50; // a playlist holds up to 5000 videos, 100 to a page
+
+// Every video in the playlist. Only a clear "it doesn't exist" counts as missing; if the
+// check itself fails, adding the first video shows whether the playlist still works.
+// complete: false when some of it couldn't be read.
 async function readPlaylist(tabId, auth, playlistId) {
-  const res = await innerTubeRequest(tabId, auth, 'browse', { browseId: 'VL' + playlistId });
-  if (res?.status === 404) return { missing: true, videoIds: new Set() };
-  let json = null;
-  try { if (res?.ok) json = JSON.parse(res.text); } catch (e) {}
-  return parsePlaylist(json, playlistId);
+  const videoIds = new Set();
+  const asked = new Set();
+  let request = { browseId: 'VL' + playlistId };
+  while (asked.size < MAX_PLAYLIST_PAGES && !pushAborted) {
+    const first = asked.size === 0;
+    asked.add(request.continuation);
+    const res = await innerTubeRequest(tabId, auth, 'browse', request);
+    if (first && res?.status === 404) return { missing: true, videoIds, complete: true };
+    let json = null;
+    try { if (res?.ok) json = JSON.parse(res.text); } catch (e) {}
+    if (!json) break;
+    const page = parsePlaylist(json, playlistId);
+    if (first && page.missing) return { missing: true, videoIds, complete: true };
+    page.videoIds.forEach(id => videoIds.add(id));
+    if (!page.next) return { missing: false, videoIds, complete: true };
+    if (asked.has(page.next)) break; // going round in circles
+    request = { continuation: page.next };
+    sendPushProgress({ phase: 'starting', message: `Checking what's already in the playlist (${videoIds.size} videos so far)...` });
+    await randomDelay(100, 300);
+  }
+  return { missing: false, videoIds, complete: false };
 }
 
 function rememberPlaylist(owner, playlistId) {
@@ -1055,6 +1074,13 @@ async function pushToYouTubePlaylist(videos, playlistName) {
       } else {
         alreadyThere = stored.videoIds;
         unproven = true;
+        if (!pushAborted) {
+          sendPushProgress({
+            phase: 'info',
+            message: stored.complete ? `Videos already in the playlist: ${alreadyThere.size}`
+              : `Could only check ${alreadyThere.size} videos in the playlist, so some may be added twice`
+          });
+        }
       }
     }
 
