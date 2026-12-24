@@ -12,11 +12,15 @@ const DEFAULT_SETTINGS = {
   cadenceMinutes: 60,
   maxAgeDays: 5,
   playlistName: 'vInder',
-  playlistId: null,
+  playlistId: null,      // the playlist used last
+  playlistIds: {},       // the playlist to keep adding to, per YouTube channel
   accountIndex: 0,
   accountNames: null,
   confirmedAccountName: null,
-  hideWatched: false
+  hideWatched: false,
+  mutedChannels: {},     // channelId -> name; their videos aren't scanned or shown
+  favouriteChannels: {}, // channelId -> name; their videos come first
+  sortOrder: 'found'
 };
 
 // Watched at or above this percentage counts as "watched"
@@ -87,8 +91,71 @@ async function getSettings() {
   return { ...DEFAULT_SETTINGS, ...result[StorageKeys.SETTINGS] };
 }
 
-async function saveSettings(settings) {
-  await chrome.storage.local.set({ [StorageKeys.SETTINGS]: settings });
+// changes: the settings to change, or a function that works them out from the current ones.
+// Never call this from inside another withWriteLock: it would wait for itself.
+function updateSettings(changes) {
+  return withWriteLock(async () => {
+    const settings = await getSettings();
+    Object.assign(settings, typeof changes === 'function' ? changes(settings) : changes);
+    await chrome.storage.local.set({ [StorageKeys.SETTINGS]: settings });
+    return settings;
+  });
+}
+
+function getChannelPreference(settings, channelId) {
+  if (settings.mutedChannels[channelId]) return 'muted';
+  if (settings.favouriteChannels[channelId]) return 'favourite';
+  return null;
+}
+
+// preference: 'muted', 'favourite' or null. Returns what it was, so it can be undone.
+async function setChannelPreference({ channelId, channelName }, preference) {
+  let previous = null;
+  await updateSettings(settings => {
+    previous = getChannelPreference(settings, channelId);
+    const mutedChannels = { ...settings.mutedChannels };
+    const favouriteChannels = { ...settings.favouriteChannels };
+    delete mutedChannels[channelId];
+    delete favouriteChannels[channelId];
+    if (preference === 'muted') mutedChannels[channelId] = channelName || channelId;
+    if (preference === 'favourite') favouriteChannels[channelId] = channelName || channelId;
+    return { mutedChannels, favouriteChannels };
+  });
+  return previous;
+}
+
+// "1:02:47" -> 3767, null without a length
+function durationSeconds(duration) {
+  return duration ? duration.split(':').reduce((total, part) => total * 60 + Number(part), 0) : null;
+}
+
+// What each order compares. Videos without a value go last either way round.
+const SORT_ORDERS = {
+  newest: { value: getPublishedTime, descending: true },
+  oldest: { value: getPublishedTime },
+  channel: { value: item => item.channelName || null },
+  shortest: { value: item => durationSeconds(item.duration) },
+  longest: { value: item => durationSeconds(item.duration), descending: true },
+  live: { value: item => item.isLive ? 0 : item.type === 'stream' ? 1 : 2 }
+};
+
+// Favourite channels first, then the chosen order; otherwise as found
+function sortQueue(items, settings) {
+  const order = SORT_ORDERS[settings.sortOrder];
+  const rows = items.map(item => ({
+    item,
+    favourite: !!settings.favouriteChannels[item.channelId],
+    value: order ? order.value(item) : null
+  }));
+  rows.sort((a, b) => {
+    if (a.favourite !== b.favourite) return a.favourite ? -1 : 1;
+    if (a.value === b.value) return 0;
+    if (a.value === null) return 1;
+    if (b.value === null) return -1;
+    const compared = typeof a.value === 'string' ? a.value.localeCompare(b.value) : a.value - b.value;
+    return order.descending ? -compared : compared;
+  });
+  return rows.map(row => row.item);
 }
 
 async function getQueue() {
@@ -99,11 +166,13 @@ async function getQueue() {
   ]);
   const queue = queueResult[StorageKeys.REVIEW_QUEUE] || [];
   const processed = processedResult[StorageKeys.PROCESSED_ITEMS] || {};
-  return queue.filter(item => {
+  const waiting = queue.filter(item => {
     const status = processed[item.videoId];
     if (settings.hideWatched && isWatched(item)) return false;
+    if (settings.mutedChannels[item.channelId]) return false;
     return status !== 'watched' && status !== 'ignored';
   }).map(withPublishedAt);
+  return sortQueue(waiting, settings);
 }
 
 // These writes are read-modify-write; run them one at a time so overlapping ones
@@ -413,9 +482,113 @@ async function getScrapeLog() {
   return result[StorageKeys.SCRAPE_LOG] || [];
 }
 
+// --- Backup ---
+
+const BACKUP_FORMAT = 1;
+// Settings that make sense on another computer. The YouTube account and its playlists stay out.
+const BACKUP_SETTINGS = ['maxAgeDays', 'playlistName', 'hideWatched', 'mutedChannels', 'favouriteChannels', 'sortOrder'];
+
+async function createBackup() {
+  const data = await chrome.storage.local.get([
+    StorageKeys.REVIEW_QUEUE, StorageKeys.PROCESSED_ITEMS,
+    StorageKeys.WATCH_LATER, StorageKeys.CHANNEL_SNAPSHOTS
+  ]);
+  const settings = await getSettings();
+  return {
+    app: 'vInder',
+    format: BACKUP_FORMAT,
+    savedAt: Date.now(),
+    reviewQueue: data[StorageKeys.REVIEW_QUEUE] || [],
+    processedItems: data[StorageKeys.PROCESSED_ITEMS] || {},
+    watchLater: data[StorageKeys.WATCH_LATER] || [],
+    channelSnapshots: data[StorageKeys.CHANNEL_SNAPSHOTS] || {},
+    settings: Object.fromEntries(BACKUP_SETTINGS.map(key => [key, settings[key]]))
+  };
+}
+
+// Checks a backup file and keeps only what vInder itself would have stored, since a file
+// can hold anything. Throws an Error with a message for the user.
+function readBackup(text) {
+  let file;
+  try { file = JSON.parse(text); } catch (e) { throw new Error("This file isn't a vInder backup."); }
+  if (file?.app !== 'vInder' || !Array.isArray(file.reviewQueue)) throw new Error("This file isn't a vInder backup.");
+  if (!(file.format <= BACKUP_FORMAT)) throw new Error('This backup was made by a newer version of vInder. Update vInder first.');
+
+  const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
+  const string = value => typeof value === 'string' ? value.slice(0, 1000) : '';
+  const isVideoId = value => typeof value === 'string' && /^[\w-]{1,30}$/.test(value);
+
+  const readItem = raw => {
+    if (!isObject(raw) || !isVideoId(raw.videoId)) return null;
+    const item = {
+      videoId: raw.videoId,
+      title: string(raw.title) || 'Untitled',
+      thumbnail: /^https:\/\//.test(raw.thumbnail) ? string(raw.thumbnail) : '',
+      publishedLabel: string(raw.publishedLabel),
+      url: 'https://www.youtube.com/watch?v=' + raw.videoId,
+      type: raw.type === 'stream' ? 'stream' : 'video',
+      isLive: raw.isLive === true,
+      watchedPercent: Number.isFinite(raw.watchedPercent) ? Math.min(100, Math.max(0, raw.watchedPercent)) : 0,
+      duration: /^\d{1,3}(:\d{2}){1,2}$/.test(raw.duration) ? raw.duration : '',
+      channelName: string(raw.channelName),
+      channelId: string(raw.channelId)
+    };
+    for (const key of ['addedAt', 'publishedAt', 'lengthCheckedAt', 'addedToWatchAt']) {
+      if (Number.isFinite(raw[key])) item[key] = raw[key];
+    }
+    if (raw.publishedAt === null) item.publishedAt = null;
+    return item;
+  };
+  const readItems = list => {
+    const byId = new Map();
+    for (const item of (Array.isArray(list) ? list : []).map(readItem)) {
+      if (item && !byId.has(item.videoId)) byId.set(item.videoId, item);
+    }
+    return [...byId.values()];
+  };
+  const readObject = (value, readEntry) => Object.fromEntries(
+    Object.entries(isObject(value) ? value : {}).map(readEntry).filter(Boolean));
+  const readChannels = value => readObject(value, ([id, name]) => [id, string(name) || id]);
+
+  const saved = isObject(file.settings) ? file.settings : {};
+  const settings = {
+    mutedChannels: readChannels(saved.mutedChannels),
+    favouriteChannels: readChannels(saved.favouriteChannels),
+    sortOrder: Object.hasOwn(SORT_ORDERS, saved.sortOrder) ? saved.sortOrder : DEFAULT_SETTINGS.sortOrder,
+    hideWatched: saved.hideWatched === true
+  };
+  if ([1, 3, 5, 7, 14].includes(saved.maxAgeDays)) settings.maxAgeDays = saved.maxAgeDays;
+  if (string(saved.playlistName).trim()) settings.playlistName = string(saved.playlistName).trim();
+
+  return {
+    savedAt: Number.isFinite(file.savedAt) ? file.savedAt : null,
+    settings,
+    data: {
+      [StorageKeys.REVIEW_QUEUE]: readItems(file.reviewQueue),
+      [StorageKeys.WATCH_LATER]: readItems(file.watchLater),
+      [StorageKeys.PROCESSED_ITEMS]: readObject(file.processedItems, ([id, status]) =>
+        isVideoId(id) && ['watched', 'ignored', 'skipped'].includes(status) && [id, status]),
+      [StorageKeys.CHANNEL_SNAPSHOTS]: readObject(file.channelSnapshots, ([id, snapshot]) =>
+        Array.isArray(snapshot?.lastVideoIds) && Number.isFinite(snapshot.lastRun)
+        && [id, { lastVideoIds: snapshot.lastVideoIds.filter(isVideoId), lastRun: snapshot.lastRun }])
+    }
+  };
+}
+
+// Replaces what's stored with a backup from readBackup
+function restoreBackup(backup) {
+  return withWriteLock(async () => {
+    const settings = await getSettings();
+    const renamed = backup.settings.playlistName && backup.settings.playlistName !== settings.playlistName;
+    Object.assign(settings, backup.settings, renamed ? { playlistId: null, playlistIds: {} } : {});
+    await chrome.storage.local.set({ ...backup.data, [StorageKeys.SETTINGS]: settings });
+  });
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
-    StorageKeys, DEFAULT_SETTINGS, getSettings, saveSettings,
+    StorageKeys, DEFAULT_SETTINGS, getSettings, updateSettings,
+    getChannelPreference, setChannelPreference, sortQueue, createBackup, readBackup, restoreBackup,
     getQueue, addToQueue, markItems, restoreItems, reconcileData,
     updateWatchedPercents, getVideosWithoutLength, storeLengths, isWatched, parsePublishedLabel, getPublishedTime, getPublishedText,
     withPublishedAt, storePublishedDates, updatePublishedDates,

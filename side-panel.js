@@ -5,7 +5,10 @@ let listVisible = false;
 let watchVisible = false;
 let clearVisible = false;
 
-// Newest last. Entries: { action, videoId, count, previous, addedToWatch }
+let favourites = {}; // channelId -> name
+
+// Newest last. Entries: { action, videoId, count, previous, addedToWatch }, or for a
+// muted channel { action: 'muted', videoId, count, channel, previousPreference }
 // Kept in session storage so closing the panel doesn't lose the undo.
 const MAX_UNDO = 50;
 let undoStack = [];
@@ -34,25 +37,36 @@ function inOrder(task) {
 
 function loadQueue(resetPosition = true) {
   return inOrder(async () => {
-    const fresh = await getQueue();
     if (resetPosition) {
-      queue = fresh;
+      queue = [];
       currentIndex = 0;
-    } else {
-      replaceQueue(fresh, queue[currentIndex]?.videoId);
     }
-    updateUI();
+    await refreshQueue();
   });
 }
 
-// Swap in a fresh queue and stay on `videoId`. If that video is gone (or we were
-// already at the end), move to the first video not yet passed this session.
+// Read the queue again. The current card stays, unless `videoId` names another one
+// (null: whatever comes first).
+async function refreshQueue(videoId) {
+  const fresh = await getQueue();
+  favourites = (await getSettings()).favouriteChannels;
+  // Look up the current card only now: a key may have moved on while this was reading
+  replaceQueue(fresh, videoId === undefined ? queue[currentIndex]?.videoId : videoId);
+  updateUI();
+}
+
+// Swap in a fresh, sorted queue: first the videos passed this session, then `videoId` as
+// the current card, then the rest. So a new order, or new videos that sort before the
+// current one, never hide anything or bring a skipped video back.
 function replaceQueue(fresh, videoId) {
-  const passed = new Set(queue.slice(0, currentIndex).map(item => item.videoId));
-  queue = fresh;
-  let idx = queue.findIndex(item => item.videoId === videoId);
-  if (idx < 0) idx = queue.findIndex(item => !passed.has(item.videoId));
-  currentIndex = idx >= 0 ? idx : queue.length;
+  const byId = new Map(fresh.map(item => [item.videoId, item]));
+  const at = queue.findIndex(item => item.videoId === videoId);
+  const passed = queue.slice(0, at >= 0 ? Math.min(at, currentIndex) : currentIndex)
+    .map(item => byId.get(item.videoId)).filter(Boolean);
+  const current = byId.has(videoId) ? [byId.get(videoId)] : [];
+  const placed = new Set([...passed, ...current]);
+  queue = [...passed, ...current, ...fresh.filter(item => !placed.has(item))];
+  currentIndex = passed.length;
 }
 
 function cardViewActive() {
@@ -94,6 +108,13 @@ function showCard(item) {
   cardTitle.textContent = item.title;
   cardChannel.textContent = item.channelName;
   renderCardAge(item);
+
+  const favourite = !!favourites[item.channelId];
+  btnFavourite.hidden = btnMute.hidden = !item.channelId;
+  btnFavourite.textContent = favourite ? '\u2605' : '\u2606';
+  btnFavourite.classList.toggle('on', favourite);
+  btnFavourite.setAttribute('aria-pressed', favourite);
+  btnFavourite.title = favourite ? 'Favourite channel: shown first. Click to remove (F)' : 'Show this channel first (F)';
 
   // Watched progress bar + badge
   const progress = document.getElementById('cardProgress');
@@ -163,14 +184,21 @@ function showThumbnail(item) {
 // Animates a copy of the card away, so the real one can show the next video at once
 function flyAway(animClass) {
   document.querySelector('.card-ghost')?.remove();
+  const draggedTo = videoCard.style.transform; // when swiped by hand, carry on from there
+  videoCard.style.transition = 'none'; // the next card is simply there, it doesn't slide in
+  resetDrag();
   const { left, top, width } = videoCard.getBoundingClientRect();
   const ghost = videoCard.cloneNode(true);
   ghost.removeAttribute('id');
   ghost.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
   ghost.classList.add('card-ghost');
   Object.assign(ghost.style, { left: `${left}px`, top: `${top}px`, width: `${width}px` });
+  ghost.style.transition = 'none';
+  ghost.style.transform = draggedTo;
   document.body.appendChild(ghost);
   void ghost.offsetWidth; // start the transition from the card's position
+  videoCard.style.transition = ghost.style.transition = '';
+  ghost.style.transform = '';
   ghost.classList.add(animClass);
   setTimeout(() => ghost.remove(), 300);
 }
@@ -202,6 +230,11 @@ async function saveAction(item, action) {
 }
 
 async function revertAction(entry) {
+  if (entry.action === 'muted') {
+    await setChannelPreference(entry.channel, entry.previousPreference);
+    if (settingsVisible) loadSettings();
+    return;
+  }
   await restoreItems(entry.previous);
   if (entry.addedToWatch) await removeFromWatchLater([entry.videoId]);
 }
@@ -224,21 +257,137 @@ function undoLast() {
     if (last.addedToWatch && watchVisible) renderWatchLater();
 
     // Reload from storage so the restored videos reappear, back on the same card
-    replaceQueue(await getQueue(), last.videoId);
-    updateUI();
+    await refreshQueue(last.videoId);
   }).finally(() => { undosPending--; });
 }
 
-// After a bulk clear, offer undo until the next action
+// After a bulk clear or a mute, offer undo until the next action
 function renderUndoBar() {
   const last = undoStack[undoStack.length - 1];
-  const show = last?.action === 'cleared';
+  const show = last?.action === 'cleared' || last?.action === 'muted';
   document.getElementById('undoBar').classList.toggle('hidden', !show);
   if (show) {
-    document.getElementById('undoBarText').textContent =
-      `Cleared ${last.count} video${last.count !== 1 ? 's' : ''}`;
+    const videos = `${last.count} video${last.count !== 1 ? 's' : ''}`;
+    document.getElementById('undoBarText').textContent = last.action === 'muted'
+      ? `Muted ${last.channel.channelName} (${videos})`
+      : `Cleared ${videos}`;
   }
 }
+
+// Favourite and muted channels
+const btnFavourite = document.getElementById('btnFavourite');
+const btnMute = document.getElementById('btnMute');
+
+function toggleFavourite() {
+  if (undosPending > 0) { lastTask.then(toggleFavourite); return; }
+  const item = queue[currentIndex];
+  if (!item?.channelId) return;
+  const favourite = !favourites[item.channelId];
+  if (favourite) favourites[item.channelId] = item.channelName;
+  else delete favourites[item.channelId];
+  updateUI();
+  return inOrder(async () => {
+    await setChannelPreference(item, favourite ? 'favourite' : null);
+    await refreshQueue(); // its other videos move up next
+  });
+}
+
+// Hides the channel's videos and leaves it out of later scans. Nothing changes on YouTube.
+function muteChannel() {
+  if (undosPending > 0) { lastTask.then(muteChannel); return; }
+  const item = queue[currentIndex];
+  if (!item?.channelId) return;
+  const { channelId, channelName, videoId } = item;
+  const count = queue.slice(currentIndex).filter(other => other.channelId === channelId).length;
+  queue = queue.filter((other, i) => i < currentIndex || other.channelId !== channelId);
+  updateUI();
+  return inOrder(async () => {
+    const channel = { channelId, channelName };
+    const previousPreference = await setChannelPreference(channel, 'muted');
+    pushUndo({ action: 'muted', videoId, count, channel, previousPreference });
+    await refreshQueue();
+  });
+}
+
+btnFavourite.addEventListener('click', toggleFavourite);
+btnMute.addEventListener('click', muteChannel);
+
+// Settings: both lists, each channel with a button to take it off
+function renderChannelLists(settings) {
+  for (const [id, channels, none] of [
+    ['favouriteList', settings.favouriteChannels, 'None yet. Press the star on a card.'],
+    ['mutedList', settings.mutedChannels, 'None. Press the speaker on a card.'],
+  ]) {
+    const chips = Object.entries(channels)
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([channelId, channelName]) => {
+        const chip = el('span', 'channel-chip', channelName);
+        const remove = el('button', null, '\u00d7');
+        remove.setAttribute('aria-label', `Remove ${channelName}`);
+        remove.addEventListener('click', () => inOrder(async () => {
+          await setChannelPreference({ channelId, channelName }, null);
+          renderChannelLists(await getSettings());
+          await refreshQueue();
+        }));
+        chip.append(remove);
+        return chip;
+      });
+    document.getElementById(id).replaceChildren(...(chips.length ? chips : [el('span', 'channel-none', none)]));
+  }
+}
+
+// Swiping by touch or pen: the same directions as the arrow keys
+const SWIPE_DISTANCE = 80;
+const SWIPES = {
+  right: { label: 'Watch', color: '#44bb44', run: () => handleAction('watched') },
+  left: { label: 'Ignore', color: '#ff4444', run: () => handleAction('ignored') },
+  down: { label: 'Skip', color: '#cccccc', run: () => handleAction('skipped') },
+  up: { label: 'Undo', color: '#cccccc', run: () => undoLast() },
+};
+const swipeHint = document.getElementById('swipeHint');
+let drag = null; // { pointerId, x, y, videoId }
+
+// Which way it has gone far enough to count, if any
+function swipeDirection(dx, dy) {
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < SWIPE_DISTANCE) return null;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx > 0 ? 'right' : 'left';
+  return dy > 0 ? 'down' : 'up';
+}
+
+function resetDrag() {
+  drag = null;
+  videoCard.classList.remove('dragging');
+  videoCard.style.transform = '';
+  swipeHint.hidden = true;
+}
+
+videoCard.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'mouse' || e.target.closest('button')) return;
+  if (!e.isPrimary) { resetDrag(); return; } // a second finger: not a swipe
+  drag = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, videoId: queue[currentIndex]?.videoId };
+  videoCard.setPointerCapture(e.pointerId);
+  videoCard.classList.add('dragging');
+});
+videoCard.addEventListener('pointermove', (e) => {
+  if (e.pointerId !== drag?.pointerId) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  videoCard.style.transform = `translate(${dx}px, ${dy}px) rotate(${dx / 20}deg)`;
+  const swipe = SWIPES[swipeDirection(dx, dy)];
+  swipeHint.hidden = !swipe;
+  if (swipe) {
+    swipeHint.textContent = swipe.label;
+    swipeHint.style.color = swipe.color;
+  }
+});
+videoCard.addEventListener('pointerup', (e) => {
+  if (e.pointerId !== drag?.pointerId) return;
+  const swipe = SWIPES[swipeDirection(e.clientX - drag.x, e.clientY - drag.y)];
+  // The card can change mid-swipe (a voice command, a key); then the swipe wasn't meant for it
+  const sameCard = drag.videoId === queue[currentIndex]?.videoId;
+  if (swipe && sameCard) swipe.run();
+  resetDrag();
+});
+videoCard.addEventListener('pointercancel', resetDrag);
 
 // Action button listeners
 document.getElementById('btnWatch').addEventListener('click', () => handleAction('watched'));
@@ -269,6 +418,8 @@ document.addEventListener('keydown', (e) => {
   else if (key === 'arrowleft' || key === 'x') handleAction('ignored');
   else if (key === 'arrowdown' || key === 's') handleAction('skipped');
   else if (key === 'arrowup') undoLast();
+  else if (key === 'f') toggleFavourite();
+  else if (key === 'm') muteChannel();
 });
 
 // Saved thumbnail links can expire: fall back to YouTube's standard one, once
@@ -501,6 +652,8 @@ document.getElementById('btnEmptyRun').addEventListener('click', triggerRun);
 
 // List view
 const queueListPanel = document.getElementById('queueListPanel');
+const queueListRows = document.getElementById('queueListRows');
+const sortOrder = document.getElementById('sortOrder');
 const clearPanel = document.getElementById('clearPanel');
 
 function hideAllPanels() {
@@ -525,7 +678,18 @@ function toggleListView() {
   cardContainer.classList.add('hidden');
   actionsBar.classList.add('hidden');
   renderQueueList();
+  getSettings().then(settings => { sortOrder.value = settings.sortOrder; });
 }
+
+sortOrder.addEventListener('change', () => {
+  const order = sortOrder.value;
+  sortOrder.blur(); // so the keyboard shortcuts work again
+  inOrder(async () => {
+    await updateSettings({ sortOrder: order });
+    await refreshQueue(null); // start at the top of the new order
+    queueListPanel.scrollTop = 0;
+  });
+});
 
 // Titles, channel names and YouTube's answers go into HTML as text, never as markup
 function escapeHtml(value) {
@@ -541,10 +705,10 @@ const STALE_BACKGROUND = 'vInder was updated but is still running the old versio
 function renderQueueList() {
   const remaining = queue.slice(currentIndex);
   if (remaining.length === 0) {
-    queueListPanel.innerHTML = '<div style="text-align:center; padding:30px; color:#666;">Queue is empty</div>';
+    queueListRows.innerHTML = '<div style="text-align:center; padding:30px; color:#666;">Queue is empty</div>';
     return;
   }
-  queueListPanel.innerHTML = remaining.map((item, i) => {
+  queueListRows.innerHTML = remaining.map((item, i) => {
     const thumbSrc = item.thumbnail || `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`;
     const typeClass = item.isLive ? 'live' : item.type === 'stream' ? 'stream' : 'video';
     const typeLabel = item.isLive ? 'LIVE' : item.type === 'stream' ? 'STREAM' : 'VIDEO';
@@ -561,7 +725,7 @@ function renderQueueList() {
         </div>
         <div class="queue-list-info">
           <div class="queue-list-title">${escapeHtml(item.title)}</div>
-          <div class="queue-list-channel">${escapeHtml(item.channelName)}<span class="queue-list-age">${escapeHtml(getPublishedText(item))}</span></div>
+          <div class="queue-list-channel">${favourites[item.channelId] ? '<span class="favourite-star">&#9733;</span> ' : ''}${escapeHtml(item.channelName)}<span class="queue-list-age">${escapeHtml(getPublishedText(item))}</span></div>
         </div>
         <span class="queue-list-type ${typeClass}">${typeLabel}</span>
       </div>
@@ -644,8 +808,7 @@ function clearFromQueue(kind) {
     const previous = await markItems(ids, 'ignored');
     pushUndo({ action: 'cleared', videoId: currentVideoId, count: ids.length, previous });
     // A reload that was already under way may have brought them back
-    replaceQueue(await getQueue(), queue[currentIndex]?.videoId);
-    updateUI();
+    await refreshQueue();
   });
 }
 
@@ -894,10 +1057,10 @@ function populateAccountDropdown(accounts, selectedIndex, confirmedName) {
     card.addEventListener('click', async () => {
       list.querySelectorAll('.account-option').forEach(c => c.classList.remove('selected'));
       card.classList.add('selected');
-      const settings = await getSettings();
-      settings.accountIndex = parseInt(card.dataset.index, 10);
-      settings.confirmedAccountName = null; // needs re-confirm after manual selection change
-      await saveSettings(settings);
+      await updateSettings({
+        accountIndex: parseInt(card.dataset.index, 10),
+        confirmedAccountName: null // needs re-confirm after manual selection change
+      });
       showConfirmedBanner(null);
     });
   });
@@ -921,28 +1084,38 @@ async function loadSettings() {
   document.getElementById('settingPlaylistName').value = settings.playlistName || 'vInder';
   populateAccountDropdown(settings.accountNames || null, settings.accountIndex ?? 0, settings.confirmedAccountName || null);
   showConfirmedBanner(settings.confirmedAccountName || null);
+  renderChannelLists(settings);
+  renderPlaylistInfo(settings);
 }
 
-document.getElementById('settingPlaylistName').addEventListener('change', async (e) => {
-  const settings = await getSettings();
-  const newName = e.target.value.trim() || 'vInder';
-  if (newName !== settings.playlistName) {
-    settings.playlistName = newName;
-    settings.playlistId = null;
-    await saveSettings(settings);
-  }
+// Whether the next push adds to an existing playlist, with a way out of it
+function renderPlaylistInfo({ playlistId }) {
+  document.getElementById('playlistInfo').textContent = playlistId
+    ? 'Every push adds to the same playlist.'
+    : 'The next push makes this playlist; later ones add to it.';
+  const link = document.getElementById('playlistLink');
+  link.classList.toggle('hidden', !playlistId);
+  if (playlistId) link.href = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`;
+  document.getElementById('btnNewPlaylist').classList.toggle('hidden', !playlistId);
+}
+
+document.getElementById('btnNewPlaylist').addEventListener('click', async () => {
+  renderPlaylistInfo(await updateSettings({ playlistId: null, playlistIds: {} }));
 });
 
-document.getElementById('settingMaxAge').addEventListener('change', async (e) => {
-  const settings = await getSettings();
-  settings.maxAgeDays = parseInt(e.target.value, 10);
-  await saveSettings(settings);
+document.getElementById('settingPlaylistName').addEventListener('change', async (e) => {
+  const playlistName = e.target.value.trim() || 'vInder';
+  // A new name means a new playlist
+  renderPlaylistInfo(await updateSettings(settings =>
+    playlistName === settings.playlistName ? {} : { playlistName, playlistId: null, playlistIds: {} }));
+});
+
+document.getElementById('settingMaxAge').addEventListener('change', (e) => {
+  updateSettings({ maxAgeDays: parseInt(e.target.value, 10) });
 });
 
 document.getElementById('settingHideWatched').addEventListener('change', async (e) => {
-  const settings = await getSettings();
-  settings.hideWatched = e.target.checked;
-  await saveSettings(settings);
+  await updateSettings({ hideWatched: e.target.checked });
   loadQueue(false);
 });
 
@@ -982,9 +1155,7 @@ document.getElementById('btnDetectAccounts').addEventListener('click', async () 
   try {
     const resp = await chrome.runtime.sendMessage({ action: 'DETECT_ACCOUNTS' });
     if (resp.accounts?.length) {
-      const settings = await getSettings();
-      settings.accountNames = resp.accounts;
-      await saveSettings(settings);
+      const settings = await updateSettings({ accountNames: resp.accounts });
       populateAccountDropdown(resp.accounts, settings.accountIndex ?? 0, settings.confirmedAccountName || null);
     } else {
       btn.textContent = 'None found';
@@ -1149,6 +1320,7 @@ chrome.runtime.onMessage.addListener((message) => {
 
       // Log result persistently in settings push log
       appendPushLog(message.phase, message.message || '');
+      if (settingsVisible) getSettings().then(renderPlaylistInfo);
 
       setTimeout(() => {
         progressPanel.classList.remove('visible');
@@ -1235,6 +1407,65 @@ document.getElementById('btnTidyData').addEventListener('click', async () => {
     result.textContent = err.message === STALE_BACKGROUND ? err.message : `Tidy-up failed: ${err.message}`;
   } finally {
     btn.disabled = false;
+  }
+});
+
+// Back up and restore
+const backupStatus = document.getElementById('backupStatus');
+const restoreFile = document.getElementById('restoreFile');
+const restoreConfirm = document.getElementById('restoreConfirm');
+let pendingBackup = null; // read and checked, waiting for a yes
+
+document.getElementById('btnBackup').addEventListener('click', async () => {
+  const backup = await createBackup();
+  const day = new Date(backup.savedAt - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }));
+  link.download = `vinder-backup-${day}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  closeRestore(`Saving ${link.download} to your downloads.`);
+});
+
+document.getElementById('btnRestore').addEventListener('click', () => restoreFile.click());
+
+restoreFile.addEventListener('change', async () => {
+  const [file] = restoreFile.files;
+  restoreFile.value = ''; // so the same file can be picked again
+  if (!file) return;
+  try {
+    const backup = readBackup(await file.text());
+    const from = backup.savedAt ? ` from ${new Date(backup.savedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}` : '';
+    closeRestore(`Backup${from}: ${backup.data.reviewQueue.length} in the queue, ${backup.data.watchLater.length} in Watch Later. Restoring replaces what's in vInder now, and can't be undone.`);
+    pendingBackup = backup;
+    restoreConfirm.classList.remove('hidden');
+  } catch (err) {
+    closeRestore(err.message);
+  }
+});
+
+function closeRestore(message) {
+  pendingBackup = null;
+  restoreConfirm.classList.add('hidden');
+  backupStatus.textContent = message;
+}
+
+document.getElementById('btnRestoreCancel').addEventListener('click', () => closeRestore('Nothing was changed.'));
+document.getElementById('btnRestoreConfirm').addEventListener('click', async () => {
+  const backup = pendingBackup;
+  if (!backup) return;
+  closeRestore('Restoring...');
+  try {
+    await inOrder(async () => {
+      await restoreBackup(backup);
+      undoStack = []; // they were about the data that was replaced
+      await chrome.storage.session.set({ undoStack });
+    });
+    await loadQueue();
+    await loadSettings();
+    backupStatus.textContent = 'Restored.';
+  } catch (err) {
+    backupStatus.textContent = `Restore failed: ${err.message}`;
   }
 });
 

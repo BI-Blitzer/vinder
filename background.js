@@ -665,19 +665,22 @@ async function runScrape() {
       return;
     }
 
-    const channels = sidebar.channels;
+    const settings = await getSettings();
+    const channels = sidebar.channels.filter(c => !settings.mutedChannels[c.channelId]);
+    const muted = sidebar.channels.length - channels.length;
+    const mutedNote = muted ? ` (${muted} muted)` : '';
     if (channels.length === 0) {
-      sendProgress({ phase: 'done', message: 'No channels with new content', percent: 100 });
+      sendProgress({ phase: 'done', message: `No channels with new content${mutedNote}`, percent: 100 });
       return;
     }
 
     console.log(`[vInder] Found ${channels.length} channels with newness dots`);
     const who = sidebar.displayName ? ` (${sidebar.displayName})` : '';
-    sendProgress({ phase: 'channels_found', message: `Found ${channels.length} channels with new content${who}`, totalChannels: channels.length });
+    sendProgress({ phase: 'channels_found', message: `Found ${channels.length} channels with new content${who}${mutedNote}`, totalChannels: channels.length });
 
-    // Step 2: Scan each channel
-    const settings = await getSettings();
-    const shuffled = shuffleArray(channels);
+    // Step 2: Scan each channel, favourites first
+    const isFavourite = c => !!settings.favouriteChannels[c.channelId];
+    const shuffled = shuffleArray(channels).sort((a, b) => isFavourite(b) - isFavourite(a));
 
     for (let i = 0; i < shuffled.length; i++) {
       if (scrapeAborted) break;
@@ -943,6 +946,23 @@ async function createPlaylist(tabId, auth, name, firstVideoId) {
   return { ok: res.ok, status: res.status, playlistId: idMatch?.[1] || null, raw: res.text.substring(0, 400) };
 }
 
+// Only a clear "it doesn't exist" counts as missing; if the check itself fails, adding
+// the first video shows whether the playlist still works
+async function readPlaylist(tabId, auth, playlistId) {
+  const res = await innerTubeRequest(tabId, auth, 'browse', { browseId: 'VL' + playlistId });
+  if (res?.status === 404) return { missing: true, videoIds: new Set() };
+  let json = null;
+  try { if (res?.ok) json = JSON.parse(res.text); } catch (e) {}
+  return parsePlaylist(json, playlistId);
+}
+
+function rememberPlaylist(owner, playlistId) {
+  return updateSettings(settings => ({
+    playlistId,
+    playlistIds: { ...settings.playlistIds, [owner]: playlistId }
+  }));
+}
+
 async function addVideoToPlaylistAPI(tabId, auth, playlistId, videoId) {
   const res = await innerTubeRequest(tabId, auth, 'browse/edit_playlist', {
     playlistId,
@@ -1017,20 +1037,26 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     }));
     sendPushProgress({ phase: 'info', message: diagMsg });
 
-    // Create playlist seeded with the first video (empty playlists may not persist)
-    const settings = await getSettings();
-    sendPushProgress({ phase: 'starting', message: `Creating playlist "${playlistName}"...` });
-    const firstVideoId = videos[0]?.videoId;
-    const created = await createPlaylist(ytTab.id, auth, playlistName, firstVideoId);
-    if (!created?.playlistId) {
-      const detail = created?.raw ? ` (HTTP ${created?.status}: ${created?.raw})` : ` (HTTP ${created?.status ?? '?'})`;
-      sendPushProgress({ phase: 'error', message: `Failed to create playlist${detail}` });
-      return { error: 'Playlist creation failed' };
+    // Every push adds to the same playlist, kept per YouTube channel: a playlist can only
+    // be changed by the channel that made it
+    const owner = pageIdHdr?.value || auth.innerTubeContext?.user?.onBehalfOfUser
+      || auth.userContext?.onBehalfOfUser || auth.delegatedSessionId || auth.displayName || 'default';
+    const { playlistIds, playlistId: lastPlaylistId } = await getSettings();
+    // Versions before 1.2 only kept the last playlist, not whose it was
+    let playlistId = playlistIds[owner] || (Object.keys(playlistIds).length === 0 && lastPlaylistId) || null;
+    let alreadyThere = new Set();
+    let unproven = false; // a stored playlist nothing has been added to yet
+    if (playlistId) {
+      sendPushProgress({ phase: 'starting', message: `Opening playlist "${playlistName}"...` });
+      const stored = await readPlaylist(ytTab.id, auth, playlistId);
+      if (stored.missing) {
+        sendPushProgress({ phase: 'info', message: 'The playlist used before is gone, so a new one will be made' });
+        playlistId = null;
+      } else {
+        alreadyThere = stored.videoIds;
+        unproven = true;
+      }
     }
-    const playlistId = created.playlistId;
-    settings.playlistId = playlistId;
-    await saveSettings(settings);
-    console.log(`[vInder] Created playlist "${playlistName}" → ${playlistId}`);
 
     // Each video leaves Watch Later as soon as it's in the playlist, so stopping or failing
     // part-way leaves exactly the videos that still need pushing
@@ -1039,16 +1065,41 @@ async function pushToYouTubePlaylist(videos, playlistName) {
       await removeFromWatchLater([video.videoId]);
     };
 
-    // First video was seeded at creation; count it and start loop at index 1
-    if (firstVideoId) await markSaved(videos[0]);
-
-    // Add remaining videos via API — refresh auth every 10 videos to prevent token expiry
     let currentAuth = auth;
-    for (let i = 1; i < videos.length; i++) {
+    // Made with its first video already in it (empty playlists may not persist)
+    const startPlaylist = async (video) => {
+      sendPushProgress({ phase: 'starting', message: `Creating playlist "${playlistName}"...` });
+      const created = await createPlaylist(ytTab.id, currentAuth, playlistName, video.videoId);
+      if (!created?.playlistId) {
+        const detail = created?.raw ? ` (HTTP ${created?.status}: ${created?.raw})` : ` (HTTP ${created?.status ?? '?'})`;
+        sendPushProgress({ phase: 'error', message: `Failed to create playlist${detail}` });
+        return false;
+      }
+      playlistId = created.playlistId;
+      unproven = false;
+      await rememberPlaylist(owner, playlistId);
+      await markSaved(video);
+      console.log(`[vInder] Created playlist "${playlistName}" → ${playlistId}`);
+      return true;
+    };
+
+    let duplicates = 0;
+    for (let i = 0; i < videos.length; i++) {
       if (pushAborted) break;
       const video = videos[i];
 
-      // Refresh auth every 10 videos — preserve captured headers/context from initial page load
+      if (alreadyThere.has(video.videoId)) {
+        duplicates++;
+        await markSaved(video);
+        continue;
+      }
+      if (!playlistId) {
+        if (!await startPlaylist(video)) return { error: 'Playlist creation failed' };
+        continue;
+      }
+
+      // Refresh auth every 10 videos to prevent token expiry — preserve captured
+      // headers/context from initial page load
       if (i > 0 && i % 10 === 0) {
         const freshAuth = await sessionAuth(session);
         if (freshAuth) currentAuth = freshAuth;
@@ -1062,28 +1113,36 @@ async function pushToYouTubePlaylist(videos, playlistName) {
         percent: Math.round(((i + 1) / videos.length) * 100)
       });
 
+      let result;
       try {
-        const result = await addVideoToPlaylistAPI(ytTab.id, currentAuth, playlistId, video.videoId);
-        if (result?.ok) {
-          await markSaved(video);
-        } else {
-          // If auth expired (401/403), refresh and retry once — preserve captures
-          if (result?.status === 401 || result?.status === 403) {
-            const retryAuth = await sessionAuth(session);
-            if (retryAuth) {
-              currentAuth = retryAuth;
-              const retry = await addVideoToPlaylistAPI(ytTab.id, currentAuth, playlistId, video.videoId);
-              if (retry?.ok) { await markSaved(video); continue; }
-            }
+        result = await addVideoToPlaylistAPI(ytTab.id, currentAuth, playlistId, video.videoId);
+        // If auth expired (401/403), refresh and retry once — preserve captures
+        if (result?.status === 401 || result?.status === 403) {
+          const retryAuth = await sessionAuth(session);
+          if (retryAuth) {
+            currentAuth = retryAuth;
+            result = await addVideoToPlaylistAPI(ytTab.id, currentAuth, playlistId, video.videoId);
           }
-          results.failed++;
-          const errDetail = `HTTP ${result?.status}${result?.raw ? ': ' + result.raw : ''}`;
-          results.errors.push(`${video.title}: ${errDetail}`);
-          console.error(`[vInder] Push failed: ${video.title} → ${errDetail}`);
         }
       } catch (err) {
+        result = { ok: false, raw: err.message };
+      }
+
+      if (result?.ok) {
+        if (unproven) {
+          unproven = false;
+          await rememberPlaylist(owner, playlistId);
+        }
+        await markSaved(video);
+      } else if (unproven && !pushAborted && (result?.status === 403 || result?.status === 404)) {
+        // Not a playlist this channel can add to: make its own instead
+        sendPushProgress({ phase: 'info', message: `Couldn't add to the playlist used before (HTTP ${result.status}), so a new one will be made` });
+        if (!await startPlaylist(video)) return { error: 'Playlist creation failed' };
+      } else {
         results.failed++;
-        results.errors.push(`${video.title}: ${err.message}`);
+        const errDetail = result?.status ? `HTTP ${result.status}${result.raw ? ': ' + result.raw : ''}` : result?.raw || 'no answer';
+        results.errors.push(`${video.title}: ${errDetail}`);
+        console.error(`[vInder] Push failed: ${video.title} → ${errDetail}`);
       }
 
       // Small delay between API calls to avoid rate limiting
@@ -1092,14 +1151,13 @@ async function pushToYouTubePlaylist(videos, playlistName) {
       }
     }
 
-    const playlistUrl = `https://www.youtube.com/playlist?list=${playlistId}`;
+    const link = playlistId ? ` | https://www.youtube.com/playlist?list=${playlistId}` : '';
     const firstErr = results.errors[0] ? ` | ${results.errors[0].substring(0, 120)}` : '';
+    const added = `${results.saved - duplicates} added to "${playlistName}"${duplicates ? `, ${duplicates} already there` : ''}`;
     const msg = pushAborted
-      ? `Stopped — ${results.saved} added and cleared from Watch Later | ${playlistUrl}`
-      : `Done — ${results.saved} added to "${playlistName}" and cleared from Watch Later${results.failed ? ', ' + results.failed + ' failed and kept' + firstErr : ''} | ${playlistUrl}`;
+      ? `Stopped — ${added}, cleared from Watch Later${link}`
+      : `Done — ${added} and cleared from Watch Later${results.failed ? ', ' + results.failed + ' failed and kept' + firstErr : ''}${link}`;
     sendPushProgress({ phase: results.failed && !results.saved ? 'error' : 'done', message: msg, percent: 100 });
-
-
 
   } catch (err) {
     results.errors.push(err.message);
@@ -1271,22 +1329,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.action === 'DETECT_ACCOUNTS') {
     detectYouTubeAccounts().then(async r => {
-      const s = await getSettings();
-      s.accountNames = r.accounts || [];
-      // Preserve confirmed name if it still exists in the new list; update its index.
-      // This prevents re-runs of Detect from losing the user's selection.
-      if (s.confirmedAccountName) {
-        const match = (r.accounts || []).find(a => a.name === s.confirmedAccountName);
-        if (match) {
-          s.accountIndex = match.index; // refresh index in case it shifted
+      await updateSettings(s => {
+        s.accountNames = r.accounts || [];
+        // Preserve confirmed name if it still exists in the new list; update its index.
+        // This prevents re-runs of Detect from losing the user's selection.
+        if (s.confirmedAccountName) {
+          const match = (r.accounts || []).find(a => a.name === s.confirmedAccountName);
+          if (match) {
+            s.accountIndex = match.index; // refresh index in case it shifted
+          } else {
+            s.confirmedAccountName = null; // account no longer detected — reset
+            s.accountIndex = 0;
+          }
         } else {
-          s.confirmedAccountName = null; // account no longer detected — reset
           s.accountIndex = 0;
         }
-      } else {
-        s.accountIndex = 0;
-      }
-      await saveSettings(s);
+        return s;
+      });
       sendResponse(r);
     }).catch(e => sendResponse({ error: e.message }));
     return true;
@@ -1363,10 +1422,7 @@ async function confirmAccount(selectedIndex) {
   const targetAccount = accountNames.find(a => a.index === idx) || accountNames[0];
   if (!targetAccount) return { name: null };
 
-  const fresh = await getSettings();
-  fresh.accountIndex = targetAccount.index;
-  fresh.confirmedAccountName = targetAccount.name;
-  await saveSettings(fresh);
+  await updateSettings({ accountIndex: targetAccount.index, confirmedAccountName: targetAccount.name });
 
   return { name: targetAccount.name, authuser: targetAccount.index };
 }

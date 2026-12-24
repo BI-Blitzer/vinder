@@ -1,6 +1,6 @@
 # vInder
 
-Swipe through new videos from your YouTube subscriptions. Tinder-style — watch it, ignore it, or skip it for later, by key, click or voice. Push your queue directly to a YouTube playlist when you're ready to watch.
+Swipe through new videos from your YouTube subscriptions. Tinder-style — watch it, ignore it, or skip it for later, by key, click, touch or voice. Push your queue directly to a YouTube playlist when you're ready to watch.
 
 <p align="center">
   <img src="screenshots/swipe.png" width="30%" alt="Swipe view" />
@@ -14,7 +14,16 @@ Swipe through new videos from your YouTube subscriptions. Tinder-style — watch
 
 1. **Scan** — reads your YouTube subscriptions to find channels with new content, then reads their latest videos, without taking you away from the tab you're on
 2. **Swipe** — cards show each new video with its length, age and how much you've watched; swipe right to watch, left to ignore, or down to come back to it later
-3. **Push** — sends the videos in Watch Later (all, or the ones you select) to a new YouTube playlist under your chosen account. Each one is cleared from Watch Later once YouTube confirms it was added; any that fail stay in the list so you can try again
+3. **Push** — sends the videos in Watch Later (all, or the ones you select) to a YouTube playlist under your chosen account. The same playlist is used every time, and videos already in it aren't added twice. Each one is cleared from Watch Later once YouTube confirms it was added; any that fail stay in the list so you can try again
+
+## What's new in 1.2
+
+- **One playlist for every push**, instead of a new one each time
+- **Favourite channels** (`F`) come first in the queue and in scans
+- **Mute a channel** (`M`) without unsubscribing
+- **Queue sorting** by date, channel, length or live first
+- **Swiping** on touch screens and with a pen
+- **Back up and restore** your queue, Watch Later and settings
 
 ## What's new in 1.1
 
@@ -61,9 +70,31 @@ In Brave, use `brave://extensions` instead.
 | `↓` or `S` | Skip: come back to it later |
 | `↑` or `Z` | Undo: take back the last one |
 | `Shift` + `←` or `Shift` + `X` | Ignore everything left from this channel |
+| `F` | Favourite this channel, or stop favouriting it |
+| `M` | Mute this channel |
 | `L` | List view |
 | `C` | Clear menu |
 | `V` | Voice: hold to talk, tap to switch hands-free on or off |
+
+On a touch screen or with a pen, swipe the card in the same directions as the arrow keys: right to watch, left to ignore, down to skip, up to undo. The card shows what will happen before you let go.
+
+## Favourites, muting and order
+
+- **Favourite** a channel with the star on its card or `F`. Its videos always come first, and scans read it first.
+- **Mute** a channel with the speaker button on its card or `M`. Its videos are hidden and scans leave it out, but you stay subscribed on YouTube. **Undo** brings it straight back.
+- **Order**, at the top of the list view (`L`), sorts the queue: as found, newest, oldest, by channel, shortest, longest or live first.
+
+Both channel lists are in **Settings**, where you can remove a channel from either one.
+
+## Your YouTube playlist
+
+The first push creates a playlist with the name set in **Settings**, and later pushes add to it. vInder keeps a separate one for each YouTube channel you push from. To begin another, click **Start a new one** in Settings or change the playlist name. If you delete the playlist on YouTube, the next push creates a new one.
+
+vInder checks the first page of the playlist (about 100 videos) for ones that are already there, so a video further down a long playlist could be added again.
+
+## Backup
+
+**Back up** in Settings saves your queue, Watch Later, reviewed videos and settings (favourite and muted channels included) to a file. **Restore...** replaces what's in vInder with what's in the file, after asking you to confirm. The file doesn't include your YouTube account, which playlist you were using, or taught voice words, so set those up again on a new computer.
 
 ## Voice control
 
@@ -121,7 +152,6 @@ A video counts as watched at 90% or more. vInder reads this from the progress ba
 | `webRequest` | Captures YouTube's own request headers (needed to route API calls to the right channel account) |
 | `storage` | Saves your queue, settings, and scan history locally |
 | `sidePanel` | Displays the vInder UI in Chrome's side panel |
-| `alarms` | Not used yet; reserved for scheduled scans |
 
 **Your data never leaves your device.** vInder reads your YouTube session and makes API calls on your behalf — everything stays between your browser and YouTube's servers.
 
