@@ -948,7 +948,16 @@ async function addVideoToPlaylistAPI(tabId, auth, playlistId, videoId) {
     playlistId,
     actions: [{ action: 'ACTION_ADD_VIDEO', addedVideoId: videoId }]
   });
-  return res ? { ok: res.ok, status: res.status, raw: res.text.substring(0, 200) } : null;
+  if (!res) return null;
+  // YouTube can answer HTTP 200 and still refuse the video; the body says which
+  let outcome = null;
+  try { outcome = JSON.parse(res.text).status; } catch (e) {}
+  const refused = res.ok && outcome !== 'STATUS_SUCCEEDED';
+  return {
+    ok: res.ok && !refused,
+    status: res.status,
+    raw: refused ? `YouTube didn't confirm it (${outcome || 'no status'})` : res.text.substring(0, 200)
+  };
 }
 
 async function pushToYouTubePlaylist(videos, playlistName) {
@@ -1023,8 +1032,15 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     await saveSettings(settings);
     console.log(`[vInder] Created playlist "${playlistName}" → ${playlistId}`);
 
+    // Each video leaves Watch Later as soon as it's in the playlist, so stopping or failing
+    // part-way leaves exactly the videos that still need pushing
+    const markSaved = async (video) => {
+      results.saved++;
+      await removeFromWatchLater([video.videoId]);
+    };
+
     // First video was seeded at creation; count it and start loop at index 1
-    if (firstVideoId) results.saved++;
+    if (firstVideoId) await markSaved(videos[0]);
 
     // Add remaining videos via API — refresh auth every 10 videos to prevent token expiry
     let currentAuth = auth;
@@ -1049,7 +1065,7 @@ async function pushToYouTubePlaylist(videos, playlistName) {
       try {
         const result = await addVideoToPlaylistAPI(ytTab.id, currentAuth, playlistId, video.videoId);
         if (result?.ok) {
-          results.saved++;
+          await markSaved(video);
         } else {
           // If auth expired (401/403), refresh and retry once — preserve captures
           if (result?.status === 401 || result?.status === 403) {
@@ -1057,7 +1073,7 @@ async function pushToYouTubePlaylist(videos, playlistName) {
             if (retryAuth) {
               currentAuth = retryAuth;
               const retry = await addVideoToPlaylistAPI(ytTab.id, currentAuth, playlistId, video.videoId);
-              if (retry?.ok) { results.saved++; continue; }
+              if (retry?.ok) { await markSaved(video); continue; }
             }
           }
           results.failed++;
@@ -1079,8 +1095,8 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     const playlistUrl = `https://www.youtube.com/playlist?list=${playlistId}`;
     const firstErr = results.errors[0] ? ` | ${results.errors[0].substring(0, 120)}` : '';
     const msg = pushAborted
-      ? `Stopped — ${results.saved} added | ${playlistUrl}`
-      : `Done — ${results.saved} added to "${playlistName}"${results.failed ? ', ' + results.failed + ' failed' + firstErr : ''} | ${playlistUrl}`;
+      ? `Stopped — ${results.saved} added and cleared from Watch Later | ${playlistUrl}`
+      : `Done — ${results.saved} added to "${playlistName}" and cleared from Watch Later${results.failed ? ', ' + results.failed + ' failed and kept' + firstErr : ''} | ${playlistUrl}`;
     sendPushProgress({ phase: results.failed && !results.saved ? 'error' : 'done', message: msg, percent: 100 });
 
 

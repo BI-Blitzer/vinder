@@ -14,9 +14,11 @@ Swipe through new videos from your YouTube subscriptions. Tinder-style — watch
 
 1. **Scan** — reads your YouTube subscriptions to find channels with new content, then reads their latest videos, without taking you away from the tab you're on
 2. **Swipe** — cards show each new video with its length, age and how much you've watched; swipe right to watch, left to ignore, or down to come back to it later
-3. **Push** — sends your kept videos to a YouTube playlist under your chosen account
+3. **Push** — sends the videos in Watch Later (all, or the ones you select) to a new YouTube playlist under your chosen account. Each one is cleared from Watch Later once YouTube confirms it was added; any that fail stay in the list so you can try again
 
 ## What's new in 1.1
+
+**1.1.1:** videos are cleared from Watch Later once they've been added to your YouTube playlist; any that fail stay so you can retry.
 
 - **Voice control**: say "right", "left", "down" or "up" (or teach it "skip" and "undo"), hold-to-talk or hands-free, with a voice test under Diagnostics
 - **Video lengths** on cards, the queue list and Watch Later, filled in for videos you'd already queued

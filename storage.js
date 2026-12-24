@@ -107,12 +107,10 @@ async function getQueue() {
 }
 
 // These writes are read-modify-write; run them one at a time so overlapping ones
-// (scan + history check, two quick undos) can't overwrite each other.
-let lastWrite = Promise.resolve();
+// (scan + history check, two quick undos) can't overwrite each other. A browser lock, so it
+// also holds between the panel and the background (swiping while a push clears videos).
 function withWriteLock(fn) {
-  const run = lastWrite.then(fn);
-  lastWrite = run.catch(() => {});
-  return run;
+  return navigator.locks.request('vinder-storage', fn);
 }
 
 function addToQueue(items) {
@@ -382,20 +380,23 @@ async function getWatchLater() {
   return result[StorageKeys.WATCH_LATER] || [];
 }
 
-async function addToWatchLater(item) {
-  const list = await getWatchLater();
-  if (list.some(v => v.videoId === item.videoId)) return false;
-  list.push({ ...item, addedToWatchAt: Date.now() });
-  await chrome.storage.local.set({ [StorageKeys.WATCH_LATER]: list });
-  return true;
+function addToWatchLater(item) {
+  return withWriteLock(async () => {
+    const list = await getWatchLater();
+    if (list.some(v => v.videoId === item.videoId)) return false;
+    list.push({ ...item, addedToWatchAt: Date.now() });
+    await chrome.storage.local.set({ [StorageKeys.WATCH_LATER]: list });
+    return true;
+  });
 }
 
-async function removeFromWatchLater(videoIds) {
-  const idSet = new Set(videoIds);
-  const list = await getWatchLater();
-  const filtered = list.filter(item => !idSet.has(item.videoId));
-  await chrome.storage.local.set({ [StorageKeys.WATCH_LATER]: filtered });
-  return videoIds.length - (list.length - filtered.length);
+function removeFromWatchLater(videoIds) {
+  return withWriteLock(async () => {
+    const idSet = new Set(videoIds);
+    const list = await getWatchLater();
+    const filtered = list.filter(item => !idSet.has(item.videoId));
+    await chrome.storage.local.set({ [StorageKeys.WATCH_LATER]: filtered });
+  });
 }
 
 async function addScrapeLog(entry) {

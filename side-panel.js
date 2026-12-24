@@ -705,9 +705,10 @@ document.getElementById('btnWatchLater').addEventListener('click', () => {
   renderWatchLater();
 });
 
-async function renderWatchLater() {
+async function renderWatchLater({ keepSelection = false } = {}) {
   const items = await getWatchLater();
-  watchSelected.clear();
+  const stillSelected = keepSelection ? items.filter(item => watchSelected.has(item.videoId)) : [];
+  watchSelected = new Set(stillSelected.map(item => item.videoId));
   updateWatchSelectCount(items.length);
 
   if (items.length === 0) {
@@ -735,6 +736,12 @@ async function renderWatchLater() {
       </div>
     `;
   }).join('');
+
+  watchList.querySelectorAll('.watch-item').forEach(row => {
+    if (!watchSelected.has(row.dataset.vid)) return;
+    row.classList.add('selected');
+    row.querySelector('input[type="checkbox"]').checked = true;
+  });
 
   // Checkbox toggles
   watchList.querySelectorAll('input[type="checkbox"]').forEach(cb => {
@@ -847,6 +854,7 @@ document.getElementById('btnPushPlaylist').addEventListener('click', async () =>
     btn.disabled = false;
     btn.textContent = '▶ YouTube';
     btn.classList.remove('running');
+    if (watchVisible) renderWatchLater({ keepSelection: true });
   }
 });
 
@@ -1136,6 +1144,8 @@ chrome.runtime.onMessage.addListener((message) => {
       progressFill.style.width = '100%';
       progressFill.style.background = message.phase === 'done' ? '#44bb44' : '#ff6666';
       pushing = false;
+      // Pushed videos have left Watch Later; any that failed stay, and stay selected
+      if (watchVisible) renderWatchLater({ keepSelection: true });
 
       // Log result persistently in settings push log
       appendPushLog(message.phase, message.message || '');
