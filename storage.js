@@ -208,7 +208,7 @@ function storePublishedDates() {
   });
 }
 
-// Queued streams that were live or scheduled get their real date once YouTube shows it,
+// Queued streams are marked live while they are, and get their real date once YouTube shows it,
 // and videos queued before lengths were read (or while live) get their length
 function updatePublishedDates(scannedItems) {
   return withWriteLock(async () => {
@@ -222,11 +222,14 @@ function updatePublishedDates(scannedItems) {
         item.duration = scanned.duration;
         changed++;
       }
+      if (scanned && !!scanned.isLive !== !!item.isLive) {
+        item.isLive = !!scanned.isLive;
+        changed++;
+      }
       const unsettled = item.publishedAt === null || item.publishedAt > Date.now();
       if (!unsettled || !scanned?.publishedAt || scanned.publishedAt === item.publishedAt) continue;
       item.publishedAt = scanned.publishedAt;
       item.publishedLabel = scanned.publishedLabel;
-      item.isLive = scanned.isLive;
       changed++;
     }
     if (changed > 0) {

@@ -161,6 +161,15 @@ test('a stream gets its real date and length once it has ended', async () => {
   assert.deepEqual([live.publishedAt, live.isLive, live.duration, dated.publishedAt], [99, false, '2:00:00', 5]);
 });
 
+test('a scheduled stream is marked live once it starts, and no longer once it has ended', async () => {
+  const start = Date.now() - 3600000;
+  const { get, local } = withData({ reviewQueue: [video('s', { publishedAt: start, isLive: false })] });
+  await get('updatePublishedDates')([video('s', { publishedAt: null, publishedLabel: '', isLive: true })]);
+  assert.deepEqual([local.data.reviewQueue[0].isLive, local.data.reviewQueue[0].publishedAt], [true, start]);
+  await get('updatePublishedDates')([video('s', { publishedAt: start + 60000, isLive: false, duration: '50:00' })]);
+  assert.equal(local.data.reviewQueue[0].isLive, false);
+});
+
 test('videos without a length: found once, not while scheduled or lately checked', async () => {
   const now = Date.now();
   const { get, local } = withData({
