@@ -1,0 +1,111 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { loadBackground } = require('./helpers/background.js');
+const { guide, guideEntry, lockup, NOTHING_NEW } = require('./helpers/youtube-data.js');
+
+const ids = items => (items || []).map(item => item.videoId);
+
+// A background whose YouTube has these channels: { one: ['videoId', ...] }
+function setUp(channels, data = {}) {
+  const loaded = loadBackground(data);
+  const { youtube, local, send, progress } = loaded;
+  youtube.guide = guide(Object.keys(channels).map(name => guideEntry(name)));
+  for (const [name, videos] of Object.entries(channels)) {
+    youtube.channels[`/@${name}/videos`] = videos.map(video => typeof video === 'string' ? lockup(video) : video);
+  }
+  return {
+    ...loaded,
+    scan: () => send({ action: 'RUN_NOW' }),
+    queued: () => ids(local.data.reviewQueue),
+    lastMessage: () => progress('SCRAPE_PROGRESS').at(-1)
+  };
+}
+
+test('a scan queues new videos with their channel, date and length', async () => {
+  const { scan, local, chrome, lastMessage } = setUp({ one: ['a'], two: ['b'] });
+  assert.deepEqual(await scan(), { success: true });
+  assert.deepEqual(ids(local.data.reviewQueue).sort(), ['a', 'b']);
+  const a = local.data.reviewQueue.find(item => item.videoId === 'a');
+  assert.deepEqual([a.channelId, a.channelName, a.duration], ['@one', 'Channel one', '4:05']);
+  assert.ok(Math.abs(Date.now() - 2 * 86400000 - a.publishedAt) < 60000);
+  assert.match(lastMessage().message, /^Done — 2 new videos from 2 channels/);
+  assert.equal(chrome.openTabs.size, 0);
+  assert.equal(local.data.scrapeLog[0].newItemsFound, 2);
+});
+
+test('a second scan only finds what is new since', async () => {
+  const { scan, queued, youtube, lastMessage } = setUp({ one: ['a'] });
+  await scan();
+  youtube.channels['/@one/videos'].unshift(lockup('b'));
+  await scan();
+  assert.deepEqual(queued(), ['a', 'b']);
+  assert.match(lastMessage().message, /1 new video /);
+});
+
+test('channels without new videos and muted channels are not read; favourites are read first', async () => {
+  const { scan, youtube, queued } = setUp({ one: ['a'], two: ['b'], fav: ['f'], muted: ['m'], quiet: ['q'] },
+    { settings: { favouriteChannels: { '@fav': 'Fav' }, mutedChannels: { '@muted': 'Muted' } } });
+  youtube.guide = guide([...['one', 'two', 'fav', 'muted'].map(name => guideEntry(name)), guideEntry('quiet', { style: NOTHING_NEW })]);
+  await scan();
+  assert.equal(queued()[0], 'f');
+  assert.deepEqual(queued().sort(), ['a', 'b', 'f']);
+  assert.equal(youtube.asked('/@muted/videos').length + youtube.asked('/@quiet/videos').length, 0);
+});
+
+test('old and reviewed videos are left out', async () => {
+  const { scan, queued } = setUp({ one: ['new', 'done', lockup('old', { meta: ['1K views', '3 weeks ago'] })] },
+    { processedItems: { done: 'ignored' } });
+  await scan();
+  assert.deepEqual(queued(), ['new']);
+});
+
+test('an ignored video stays gone in later scans', async () => {
+  const { scan, get, queued } = setUp({ one: ['a', 'b'] });
+  await scan();
+  await get('markItems')(['a'], 'ignored');
+  await scan();
+  await scan();
+  assert.deepEqual(queued(), ['b']);
+});
+
+test('watched progress comes from channel pages and from history', async () => {
+  const { scan, youtube, local } = setUp({ one: [lockup('a', { percent: 95 }), 'b'] });
+  youtube.history = { items: [{ lockupViewModel: { contentId: 'b', overlay: { thumbnailOverlayProgressBarViewModel: { startPercent: 40 } } } }] };
+  await scan();
+  assert.deepEqual(local.data.reviewQueue.map(item => [item.videoId, item.watchedPercent]), [['a', 95], ['b', 40]]);
+});
+
+test('a history page that cannot be read does not stop the scan', async () => {
+  const { scan, youtube, queued, local } = setUp({ one: ['a'] });
+  youtube.answer = ({ path }) => path === '/feed/history' && youtube.reply('Before you continue');
+  await scan();
+  assert.deepEqual(queued(), ['a']);
+  assert.match(local.data.scrapeLog[0].errors[0], /not signed in/);
+});
+
+test('one channel failing does not stop the others', async () => {
+  const { scan, youtube, get, queued } = setUp({ one: ['a'], two: ['b'] });
+  youtube.answer = ({ path }) => path.startsWith('/@one/') && youtube.reply('', 500);
+  await scan();
+  assert.deepEqual(queued(), ['b']);
+  assert.equal(get('scrapeInProgress'), false);
+});
+
+test('missing lengths are looked up on the channel page, then the video page', async () => {
+  const { send, youtube, local } = setUp({ one: ['a'] }, {
+    reviewQueue: [{ videoId: 'a', channelId: '@one' }, { videoId: 'b', channelId: '@one' }],
+    watchLater: [{ videoId: 'removed', channelId: '@one' }]
+  });
+  youtube.videoPages.b = 61;
+  const result = await send({ action: 'TIDY_DATA' });
+  assert.deepEqual(result.lengths, { filled: 2, left: 0 });
+  assert.deepEqual(local.data.reviewQueue.map(item => item.duration), ['4:05', '1:01']);
+  assert.ok(local.data.watchLater[0].lengthCheckedAt);
+});
+
+test('confirming an account uses the one picked', async () => {
+  const accounts = [{ index: 0, name: 'First' }, { index: 1, name: 'Second' }];
+  const { send, local } = setUp({}, { settings: { accountNames: accounts } });
+  assert.deepEqual(await send({ action: 'CONFIRM_ACCOUNT', selectedIndex: 1 }), { name: 'Second', authuser: 1 });
+  assert.equal(local.data.settings.confirmedAccountName, 'Second');
+});
