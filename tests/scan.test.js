@@ -165,3 +165,18 @@ test('a video on both of a channel\'s pages is queued and counted once', async (
   assert.deepEqual(queued(), ['a']);
   assert.match(lastMessage().message, /1 new video /);
 });
+
+test('storage is still tidied after a scan, or an update, when it is too full to save to', async () => {
+  const data = { reviewQueue: [{ videoId: 'done', channelId: '@x' }], processedItems: { done: 'ignored' } };
+  const full = changes => 'scrapeLog' in changes || changes.reviewQueue?.length > 0;
+
+  const scanned = setUp({ one: ['a'] }, data);
+  scanned.local.refuse = full;
+  assert.deepEqual(await scanned.scan(), { success: true });
+  assert.deepEqual(scanned.queued(), []);
+
+  const updated = setUp({}, data);
+  updated.local.refuse = full;
+  await Promise.all(updated.chrome.runtime.onInstalled.emit());
+  assert.deepEqual(updated.queued(), []);
+});

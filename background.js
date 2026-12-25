@@ -730,7 +730,8 @@ async function runScrape() {
     await forceCloseAllScrapeTabs();
     userTabId = null;
     scrapeInProgress = false;
-    await addScrapeLog(logEntry);
+    // If storage is full, the tidy-up below is what makes room again
+    await addScrapeLog(logEntry).catch(err => console.warn('[vInder] Scan log not saved:', err.message));
     await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
     console.log('[vInder] Scan complete:', logEntry);
     try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
@@ -1299,7 +1300,7 @@ async function runDiagnostics() {
 // --- Lifecycle ---
 
 chrome.runtime.onInstalled.addListener(async () => {
-  await storePublishedDates();
+  await storePublishedDates().catch(err => console.warn('[vInder] Dates not saved:', err.message));
   await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
   console.log('[vInder] Installed — use Scan button to run');
   fillInLengths().catch(err => console.warn('[vInder] Filling in lengths failed:', err.message));
