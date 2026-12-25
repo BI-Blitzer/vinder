@@ -268,3 +268,15 @@ test('videos gone from a channel are still forgotten when it has no Live tab', a
   await scan();
   assert.deepEqual(local.data.channelSnapshots['@one'].lastVideoIds, ['b']);
 });
+
+test('an ignored video older than the max age stays gone when the age is raised', async () => {
+  // Queued, but not noted as known: as after Reset Snapshots
+  const old = { videoId: 'old', channelId: '@one', addedAt: Date.now(), publishedAt: Date.now() - 8 * 86400000 };
+  const { scan, get, queued } = setUp({ one: ['a', lockup('old', { meta: ['1K views', '8 days ago'] })] }, { reviewQueue: [old] });
+  await scan();
+  await get('markItems')(['old'], 'ignored');
+  await get('reconcileData')();
+  await get('updateSettings')({ maxAgeDays: 14 });
+  await scan();
+  assert.deepEqual(queued(), ['a']);
+});

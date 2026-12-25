@@ -611,8 +611,9 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   const snapshot = snapshots[channel.channelId];
   const previousIds = new Set(snapshot?.lastVideoIds || []);
 
-  const processedResult = await chrome.storage.local.get(StorageKeys.PROCESSED_ITEMS);
-  const processedItems = processedResult[StorageKeys.PROCESSED_ITEMS] || {};
+  const stored = await chrome.storage.local.get([StorageKeys.PROCESSED_ITEMS, StorageKeys.REVIEW_QUEUE]);
+  const processedItems = stored[StorageKeys.PROCESSED_ITEMS] || {};
+  const queuedIds = new Set((stored[StorageKeys.REVIEW_QUEUE] || []).map(item => item.videoId));
 
   const newItems = [];
   const tooOld = new Set(); // not noted as known, so they turn up if the max age is raised
@@ -620,7 +621,11 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   for (const item of allItems) {
     if (previousIds.has(item.videoId)) { skipKnown++; continue; }
     if (processedItems[item.videoId] === 'watched' || processedItems[item.videoId] === 'ignored') { skipProcessed++; continue; }
-    if (item.publishedAt && now - item.publishedAt > maxAgeMs) { skipOld++; tooOld.add(item.videoId); continue; }
+    if (item.publishedAt && now - item.publishedAt > maxAgeMs) {
+      skipOld++;
+      if (!queuedIds.has(item.videoId)) tooOld.add(item.videoId);
+      continue;
+    }
     newItems.push(item);
   }
   console.log(`[vInder] Delta: ${allItems.length} total, ${newItems.length} new, ${skipKnown} known, ${skipProcessed} processed, ${skipOld} old`);
