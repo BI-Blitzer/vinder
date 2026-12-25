@@ -75,7 +75,8 @@ function loadBackground(data = {}, { browser = createBrowser(), youtube = create
   const document = { cookie: 'SAPISID=test', querySelector: () => null, querySelectorAll: () => [] };
   chrome.scripting.executeScript = async ({ target, func, args = [] }) => {
     await chrome.tabs.get(target.tabId);
-    return [{ result: func ? structuredClone(await func(...structuredClone(args))) : null }];
+    if (!func) return [{ result: { type: 'videos', items: [] } }]; // content-scraper.js, on an empty page
+    return [{ result: structuredClone(await func(...structuredClone(args))) }];
   };
 
   // YouTube's own page makes a signed-in request as it loads

@@ -553,12 +553,14 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   const pageTypes = ['videos', 'streams'];
   const fetched = await Promise.all(pageTypes.map(pageType => fetchChannelPage(channel.channelUrl, pageType)));
   let usedTab = false;
+  let complete = true; // false if stopped, or a page couldn't be read directly
 
   for (let k = 0; k < pageTypes.length; k++) {
-    if (scrapeAborted) break;
+    if (scrapeAborted) { complete = false; break; }
     let data = fetched[k];
     if (!data) {
       usedTab = true;
+      complete = false;
       logEntry.tabFallbacks = (logEntry.tabFallbacks || 0) + 1;
       data = await scrapeChannelPage(channel.channelUrl, pageTypes[k]);
       await randomDelay(500, 1000);
@@ -612,7 +614,8 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
     old: skipOld
   });
 
-  await saveSnapshot(channel.channelId, currentIds);
+  // Forgetting a video that is still on the channel would bring it back once reviewed
+  await saveSnapshot(channel.channelId, complete ? currentIds : [...new Set([...currentIds, ...previousIds])]);
 
   let added = 0;
   if (newItems.length > 0) {

@@ -109,3 +109,25 @@ test('confirming an account uses the one picked', async () => {
   assert.deepEqual(await send({ action: 'CONFIRM_ACCOUNT', selectedIndex: 1 }), { name: 'Second', authuser: 1 });
   assert.equal(local.data.settings.confirmedAccountName, 'Second');
 });
+
+test('an ignored video stays gone after a scan is stopped part-way', async () => {
+  const { scan, send, get, queued, youtube } = setUp({ one: ['a', 'b'] });
+  await scan();
+  await get('markItems')(['a'], 'ignored');
+  youtube.answer = async ({ path }) => { if (path === '/@one/videos') await send({ action: 'STOP_SCAN' }); };
+  await scan();
+  youtube.answer = null;
+  await scan();
+  assert.deepEqual(queued(), ['b']);
+});
+
+test('an ignored video stays gone after its page could not be read', async () => {
+  const { scan, get, queued, youtube } = setUp({ one: ['a', 'b'] });
+  await scan();
+  await get('markItems')(['a'], 'ignored');
+  youtube.answer = ({ path }) => path === '/@one/videos' && youtube.reply('', 500);
+  await scan();
+  youtube.answer = null;
+  await scan();
+  assert.deepEqual(queued(), ['b']);
+});
