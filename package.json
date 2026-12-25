@@ -1,0 +1,12 @@
+{
+  "name": "vinder",
+  "private": true,
+  "description": "Development only: runs the tests. The extension itself has no build step.",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "check": "node tests/check-files.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
