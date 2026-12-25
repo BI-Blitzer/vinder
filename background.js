@@ -32,8 +32,13 @@ function shuffleArray(arr) {
 
 // --- Progress messaging ---
 
+// Fails when the panel is closed, which is fine
+function tellPanel(message) {
+  chrome.runtime.sendMessage(message).catch(() => {});
+}
+
 function sendProgress(data) {
-  try { chrome.runtime.sendMessage({ action: 'SCRAPE_PROGRESS', ...data }); } catch (e) {}
+  tellPanel({ action: 'SCRAPE_PROGRESS', ...data });
 }
 
 // --- Tab helpers ---
@@ -357,7 +362,7 @@ async function refreshWatched() {
   const percents = extractWatchedPercents(html);
   const updated = await updateWatchedPercents(percents);
   if (updated > 0) {
-    try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+    tellPanel({ action: 'QUEUE_UPDATED' });
   }
   console.log(`[vInder] History: ${Object.keys(percents).length} watched videos, ${updated} queued videos updated`);
   return { percents, updated };
@@ -481,7 +486,7 @@ function fillInLengths() {
       const left = missing.length - found() - checked.length;
       console.log(`[vInder] Lengths: ${filled} filled in, ${left} still to look up`);
       if (filled > 0) {
-        try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+        tellPanel({ action: 'QUEUE_UPDATED' });
       }
       return { filled, left };
     } finally {
@@ -618,7 +623,7 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   if (newItems.length > 0) {
     added = await addToQueue(newItems);
     logEntry.newItemsFound += added;
-    try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+    tellPanel({ action: 'QUEUE_UPDATED' });
   }
 
   // Only once they're queued: a known video is never queued again.
@@ -734,7 +739,7 @@ async function runScrape() {
     await addScrapeLog(logEntry).catch(err => console.warn('[vInder] Scan log not saved:', err.message));
     await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
     console.log('[vInder] Scan complete:', logEntry);
-    try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+    tellPanel({ action: 'QUEUE_UPDATED' });
     fillInLengths().catch(err => console.warn('[vInder] Filling in lengths failed:', err.message));
   }
 }
@@ -745,7 +750,7 @@ let pushInProgress = false;
 let pushAborted = false;
 
 function sendPushProgress(data) {
-  try { chrome.runtime.sendMessage({ action: 'PUSH_PROGRESS', ...data }); } catch (e) {}
+  tellPanel({ action: 'PUSH_PROGRESS', ...data });
 }
 
 // Capture the exact InnerTube request BODY that YouTube builds for this session/channel.

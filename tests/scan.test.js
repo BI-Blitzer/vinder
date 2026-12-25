@@ -180,3 +180,19 @@ test('storage is still tidied after a scan, or an update, when it is too full to
   await Promise.all(updated.chrome.runtime.onInstalled.emit());
   assert.deepEqual(updated.queued(), []);
 });
+
+test('scanning with the panel closed leaves no errors behind', async () => {
+  const { scan, chrome } = setUp({ one: ['a'] });
+  const unhandled = [];
+  // Chrome's answer when nothing is listening. Notes the ones nobody deals with.
+  chrome.runtime.sendMessage = ({ action }) => {
+    const answer = Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'));
+    const { catch: handle } = answer;
+    unhandled.push(action);
+    answer.catch = function (fn) { unhandled.pop(); return handle.call(this, fn); };
+    handle.call(answer, () => {});
+    return answer;
+  };
+  await scan();
+  assert.deepEqual(unhandled, []);
+});
