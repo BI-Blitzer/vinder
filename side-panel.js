@@ -1135,6 +1135,7 @@ document.getElementById('btnConfirmAccount').addEventListener('click', async () 
       // Re-render picker so the confirmed card stays highlighted
       const settings = await getSettings();
       populateAccountDropdown(settings.accountNames || null, settings.accountIndex ?? 0, settings.confirmedAccountName || null);
+      btn.textContent = 'Confirm';
     } else {
       btn.textContent = 'Not found';
       setTimeout(() => { btn.textContent = 'Confirm'; }, 2000);
@@ -1144,7 +1145,6 @@ document.getElementById('btnConfirmAccount').addEventListener('click', async () 
     setTimeout(() => { btn.textContent = 'Confirm'; }, 2000);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Confirm';
   }
 });
 
@@ -1157,18 +1157,16 @@ document.getElementById('btnDetectAccounts').addEventListener('click', async () 
     if (resp.accounts?.length) {
       const settings = await updateSettings({ accountNames: resp.accounts });
       populateAccountDropdown(resp.accounts, settings.accountIndex ?? 0, settings.confirmedAccountName || null);
+      btn.textContent = 'Detect';
     } else {
       btn.textContent = 'None found';
       setTimeout(() => { btn.textContent = 'Detect'; }, 2000);
-      return;
     }
   } catch (e) {
     btn.textContent = 'Error';
     setTimeout(() => { btn.textContent = 'Detect'; }, 2000);
-    return;
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Detect';
   }
 });
 

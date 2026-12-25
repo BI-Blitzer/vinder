@@ -111,3 +111,19 @@ test('restoring asks first, then replaces everything and forgets the old undo', 
   assert.deepEqual(waiting(), ['from-backup']);
   assert.deepEqual(chrome.storage.session.data.undoStack, []);
 });
+
+test('Detect and Confirm say when they found nothing', async () => {
+  const { $, chrome, browser } = await loadPanel();
+  browser.timers.pause(); // before the text goes back to normal
+  chrome.runtime.sendMessage = async ({ action }) => action === 'DETECT_ACCOUNTS' ? { accounts: [] } : { name: null };
+  await $('btnDetectAccounts').click();
+  assert.equal($('btnDetectAccounts').textContent, 'None found');
+  await $('btnConfirmAccount').click();
+  assert.equal($('btnConfirmAccount').textContent, 'Not found');
+  assert.equal($('btnConfirmAccount').disabled, false);
+
+  chrome.runtime.sendMessage = async () => { throw new Error('gone'); };
+  await $('btnDetectAccounts').click();
+  await $('btnConfirmAccount').click();
+  assert.deepEqual([$('btnDetectAccounts').textContent, $('btnConfirmAccount').textContent], ['Error', 'Error']);
+});
