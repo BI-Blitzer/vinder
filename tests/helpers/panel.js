@@ -39,8 +39,10 @@ class FakeElement {
   blur() {}
 }
 
-async function loadPanel({ browser = createBrowser(), data = {}, undoStack } = {}) {
+// background: one from loadBackground, to answer what the panel sends
+async function loadPanel({ browser = createBrowser(), data = {}, undoStack, background } = {}) {
   const { chrome } = browser.globals;
+  if (background) chrome.runtime.sendMessage = background.send;
   Object.assign(chrome.storage.local.data, structuredClone(data));
   if (undoStack) chrome.storage.session.data.undoStack = undoStack;
 

@@ -1354,7 +1354,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'STOP_SCAN') {
     scrapeAborted = true;
     forceCloseAllScrapeTabs();
-    sendResponse({ success: true });
+    sendResponse({ inProgress: scrapeInProgress });
     return false;
   }
   if (message.action === 'GET_SCRAPE_STATUS') {
@@ -1373,7 +1373,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'STOP_PUSH') {
     pushAborted = true;
     closeTabs([...pushTabs]);
-    sendResponse({ success: true });
+    sendResponse({ inProgress: pushInProgress });
+    return false;
+  }
+  if (message.action === 'GET_PUSH_STATUS') {
+    sendResponse({ inProgress: pushInProgress });
     return false;
   }
   if (message.action === 'TIDY_DATA') {

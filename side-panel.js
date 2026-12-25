@@ -627,14 +627,25 @@ function offerStop(button) {
   button.classList.add('running');
 }
 
+// Usually a "done" message frees the button. But Chrome may have stopped the background,
+// before this or while it was stopping; then none comes, so keep asking.
+async function requestStop(button, stopAction, statusAction, onStopped) {
+  button.textContent = 'Stopping...';
+  button.disabled = true;
+  const ask = action => chrome.runtime.sendMessage({ action }).catch(() => null);
+  let answer = await ask(stopAction);
+  while (button.disabled) {
+    if (!answer?.inProgress) { onStopped(); return; }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    if (button.disabled) answer = await ask(statusAction);
+  }
+}
+
 async function triggerRun() {
   const btn = document.getElementById('btnRunNow');
 
   if (scanning) {
-    // Stop the scan
-    chrome.runtime.sendMessage({ action: 'STOP_SCAN' });
-    btn.textContent = 'Stopping...';
-    btn.disabled = true;
+    requestStop(btn, 'STOP_SCAN', 'GET_SCRAPE_STATUS', () => showProgress({ phase: 'done', message: 'Stopped' }));
     return;
   }
 
@@ -983,9 +994,7 @@ document.getElementById('btnPushPlaylist').addEventListener('click', async () =>
   const btn = document.getElementById('btnPushPlaylist');
 
   if (pushing) {
-    chrome.runtime.sendMessage({ action: 'STOP_PUSH' });
-    btn.textContent = 'Stopping...';
-    btn.disabled = true;
+    requestStop(btn, 'STOP_PUSH', 'GET_PUSH_STATUS', () => showPushProgress({ phase: 'done', message: 'Stopped' }));
     return;
   }
 
@@ -1304,6 +1313,35 @@ function showProgress(data) {
   }
 }
 
+function showPushProgress(message) {
+  // Reuse the progress bar for push updates
+  openProgress();
+  progressStatus.textContent = message.message || '';
+  if (message.total) {
+    progressFill.classList.remove('indeterminate');
+    progressFill.style.width = (message.percent || 0) + '%';
+    progressCounts.textContent = `${message.current || 0} / ${message.total} videos`;
+  }
+  if (message.phase === 'info') {
+    // Diagnostic-only — persist to log but don't change bar state
+    appendPushLog('info', message.message || '');
+  }
+  if (message.phase === 'done' || message.phase === 'error') {
+    pushing = false;
+    endProgress(message.phase, document.getElementById('btnPushPlaylist'), '▶ YouTube');
+    // Pushed videos have left Watch Later; any that failed stay, and stay selected
+    if (watchVisible) renderWatchLater({ keepSelection: true });
+
+    // Log result persistently in settings push log
+    appendPushLog(message.phase, message.message || '');
+    if (settingsVisible) getSettings().then(renderPlaylistInfo);
+  } else if (!pushing) {
+    // Started before this panel was opened
+    pushing = true;
+    offerStop(document.getElementById('btnPushPlaylist'));
+  }
+}
+
 // Listen for queue updates and progress from background
 chrome.runtime.onMessage.addListener((message) => {
   if (message.action === 'QUEUE_UPDATED') {
@@ -1313,32 +1351,7 @@ chrome.runtime.onMessage.addListener((message) => {
     showProgress(message);
   }
   if (message.action === 'PUSH_PROGRESS') {
-    // Reuse the progress bar for push updates
-    openProgress();
-    progressStatus.textContent = message.message || '';
-    if (message.total) {
-      progressFill.classList.remove('indeterminate');
-      progressFill.style.width = (message.percent || 0) + '%';
-      progressCounts.textContent = `${message.current || 0} / ${message.total} videos`;
-    }
-    if (message.phase === 'info') {
-      // Diagnostic-only — persist to log but don't change bar state
-      appendPushLog('info', message.message || '');
-    }
-    if (message.phase === 'done' || message.phase === 'error') {
-      pushing = false;
-      endProgress(message.phase, document.getElementById('btnPushPlaylist'), '▶ YouTube');
-      // Pushed videos have left Watch Later; any that failed stay, and stay selected
-      if (watchVisible) renderWatchLater({ keepSelection: true });
-
-      // Log result persistently in settings push log
-      appendPushLog(message.phase, message.message || '');
-      if (settingsVisible) getSettings().then(renderPlaylistInfo);
-    } else if (!pushing) {
-      // Started before this panel was opened
-      pushing = true;
-      offerStop(document.getElementById('btnPushPlaylist'));
-    }
+    showPushProgress(message);
   }
 });
 
