@@ -656,8 +656,9 @@ async function runScrape() {
   scrapeAborted = false;
 
   const logEntry = { timestamp: Date.now(), channelsProcessed: 0, newItemsFound: 0, errors: [], channelResults: [] };
+  let ending = null; // the last message: sent once another scan can start, as the panel may ask at once
   // Stopping closes the tab, so whatever was using it fails; that isn't worth reporting
-  const sendStopped = () => sendProgress({
+  const stopped = () => ({
     phase: 'done', message: `Stopped — ${logEntry.newItemsFound} videos from ${logEntry.channelsProcessed} channels`,
     percent: 100, newItems: logEntry.newItemsFound
   });
@@ -684,13 +685,13 @@ async function runScrape() {
     const sidebar = await readSubscriptions(message => {
       if (!scrapeAborted) sendProgress({ phase: 'reading_sidebar', message });
     });
-    if (scrapeAborted) { sendStopped(); return; }
+    if (scrapeAborted) { ending = stopped(); return; }
     logEntry.subscriptionsRead = sidebar.method || null;
     if (sidebar.guideError) logEntry.errors.push(`Read the sidebar instead: ${sidebar.guideError}`);
 
     if (sidebar.error) {
       logEntry.errors.push(sidebar.error);
-      sendProgress({ phase: 'error', message: sidebar.error });
+      ending = { phase: 'error', message: sidebar.error };
       return;
     }
 
@@ -699,7 +700,7 @@ async function runScrape() {
     const muted = sidebar.channels.length - channels.length;
     const mutedNote = muted ? ` (${muted} muted)` : '';
     if (channels.length === 0) {
-      sendProgress({ phase: 'done', message: `No channels with new content${mutedNote}`, percent: 100 });
+      ending = { phase: 'done', message: `No channels with new content${mutedNote}`, percent: 100 };
       return;
     }
 
@@ -741,19 +742,20 @@ async function runScrape() {
       }
     }
 
-    if (scrapeAborted) { sendStopped(); return; }
+    if (scrapeAborted) { ending = stopped(); return; }
     const msg = `Done — ${logEntry.newItemsFound} new video${logEntry.newItemsFound !== 1 ? 's' : ''} from ${logEntry.channelsProcessed} channels`;
-    sendProgress({ phase: 'done', message: msg, percent: 100, newItems: logEntry.newItemsFound });
+    ending = { phase: 'done', message: msg, percent: 100, newItems: logEntry.newItemsFound };
 
   } catch (err) {
-    if (scrapeAborted) { sendStopped(); return; }
+    if (scrapeAborted) { ending = stopped(); return; }
     logEntry.errors.push(`Fatal: ${err.message}`);
     console.error('[vInder] Fatal error:', err);
-    sendProgress({ phase: 'error', message: `Error: ${err.message}` });
+    ending = { phase: 'error', message: `Error: ${err.message}` };
   } finally {
     await forceCloseAllScrapeTabs();
     userTabId = null;
     scrapeInProgress = false;
+    if (ending) sendProgress(ending);
     // If storage is full, the tidy-up below is what makes room again
     await addScrapeLog(logEntry).catch(err => console.warn('[vInder] Scan log not saved:', err.message));
     await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
@@ -1036,6 +1038,7 @@ async function pushToYouTubePlaylist(videos, playlistName) {
 
   const results = { saved: 0, failed: 0, errors: [] };
   let ytTab = null;
+  let ending = null; // the last message: sent once another push can start, as the panel may ask at once
 
   try {
     const settings0 = await getSettings();
@@ -1059,7 +1062,7 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     // Get auth credentials
     const auth = await sessionAuth(session);
     if (!auth) {
-      sendPushProgress({ phase: 'error', message: 'Could not get YouTube auth — are you logged in?' });
+      ending = { phase: 'error', message: 'Could not get YouTube auth — are you logged in?' };
       return { error: 'Auth failed' };
     }
 
@@ -1128,7 +1131,7 @@ async function pushToYouTubePlaylist(videos, playlistName) {
       const created = await createPlaylist(ytTab.id, currentAuth, playlistName, video.videoId);
       if (!created?.playlistId) {
         const detail = created?.raw ? ` (HTTP ${created?.status}: ${created?.raw})` : ` (HTTP ${created?.status ?? '?'})`;
-        sendPushProgress({ phase: 'error', message: `Failed to create playlist${detail}` });
+        ending = { phase: 'error', message: `Failed to create playlist${detail}` };
         return false;
       }
       playlistId = created.playlistId;
@@ -1213,19 +1216,20 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     const msg = pushAborted
       ? `Stopped — ${added}, cleared from Watch Later${link}`
       : `Done — ${added} and cleared from Watch Later${results.failed ? ', ' + results.failed + ' failed and kept' + firstErr : ''}${link}`;
-    sendPushProgress({ phase: results.failed && !results.saved ? 'error' : 'done', message: msg, percent: 100 });
+    ending = { phase: results.failed && !results.saved ? 'error' : 'done', message: msg, percent: 100 };
 
   } catch (err) {
     if (pushAborted) {
       // Stopping closes the tab, so whatever was using it fails; that isn't worth reporting
-      sendPushProgress({ phase: 'done', message: `Stopped — ${results.saved} cleared from Watch Later`, percent: 100 });
+      ending = { phase: 'done', message: `Stopped — ${results.saved} cleared from Watch Later`, percent: 100 };
       return results;
     }
     results.errors.push(err.message);
-    sendPushProgress({ phase: 'error', message: `Error: ${err.message}` });
+    ending = { phase: 'error', message: `Error: ${err.message}` };
   } finally {
     if (ytTab) await closeTab(ytTab.id);
     pushInProgress = false;
+    if (ending) sendPushProgress(ending);
   }
 
   return results;

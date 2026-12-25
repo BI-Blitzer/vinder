@@ -232,3 +232,25 @@ for (const [what, action, id, label] of [
     assert.deepEqual([$(id).textContent, $(id).disabled], [label, false]);
   });
 }
+
+// Pressing the button again in the instant the result shows
+for (const [what, action, id, label] of [
+  ['scan', 'SCRAPE_PROGRESS', 'btnRunNow', 'Scan'],
+  ['push', 'PUSH_PROGRESS', 'btnPushPlaylist', '▶ YouTube']
+]) {
+  test(`a ${what} started the moment the last one ends runs, and its button does not stick`, async () => {
+    const background = loadBackground({ watchLater: [video('bad')] });
+    const { $, chrome, receive, settle } = await loadPanel({ data: { watchLater: three }, background });
+    // The first one fails, so there is something left to do again
+    background.youtube.answer = ({ path }) => path !== '/feed/history' && background.youtube.reply('', 500);
+    let ended = 0;
+    background.chrome.runtime.sendMessage = async (message) => {
+      receive(message);
+      if (message.action === action && ['done', 'error'].includes(message.phase) && ++ended === 1) $(id).click();
+    };
+    await $(id).click();
+    await settle(3000);
+    assert.equal(ended, 2);
+    assert.deepEqual([$(id).textContent, $(id).disabled], [label, false]);
+  });
+}
