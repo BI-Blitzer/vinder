@@ -141,3 +141,12 @@ test('new videos that could not be saved are found again by the next scan', asyn
   await scan();
   assert.deepEqual(queued(), ['a']);
 });
+
+test('raising the max video age finds the older videos', async () => {
+  const { scan, get, queued } = setUp({ one: ['a', lockup('older', { meta: ['1K views', '10 days ago'] })] });
+  await scan();
+  assert.deepEqual(queued(), ['a']);
+  await get('updateSettings')({ maxAgeDays: 14 });
+  await scan();
+  assert.deepEqual(queued(), ['a', 'older']);
+});

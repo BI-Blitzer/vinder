@@ -591,17 +591,17 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   const snapshots = await getSnapshots();
   const snapshot = snapshots[channel.channelId];
   const previousIds = new Set(snapshot?.lastVideoIds || []);
-  const currentIds = allItems.map(i => i.videoId);
 
   const processedResult = await chrome.storage.local.get(StorageKeys.PROCESSED_ITEMS);
   const processedItems = processedResult[StorageKeys.PROCESSED_ITEMS] || {};
 
   const newItems = [];
+  const tooOld = new Set(); // not noted as known, so they turn up if the max age is raised
   let skipKnown = 0, skipProcessed = 0, skipOld = 0;
   for (const item of allItems) {
     if (previousIds.has(item.videoId)) { skipKnown++; continue; }
     if (processedItems[item.videoId] === 'watched' || processedItems[item.videoId] === 'ignored') { skipProcessed++; continue; }
-    if (item.publishedAt && now - item.publishedAt > maxAgeMs) { skipOld++; continue; }
+    if (item.publishedAt && now - item.publishedAt > maxAgeMs) { skipOld++; tooOld.add(item.videoId); continue; }
     newItems.push(item);
   }
   console.log(`[vInder] Delta: ${allItems.length} total, ${newItems.length} new, ${skipKnown} known, ${skipProcessed} processed, ${skipOld} old`);
@@ -623,6 +623,7 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
 
   // Only once they're queued: a known video is never queued again.
   // Forgetting a video that is still on the channel would bring it back once reviewed.
+  const currentIds = allItems.map(i => i.videoId).filter(id => !tooOld.has(id));
   await saveSnapshot(channel.channelId, complete ? currentIds : [...new Set([...currentIds, ...previousIds])]);
 
   return { newCount: added, usedTab };
