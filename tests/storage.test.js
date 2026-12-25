@@ -109,6 +109,12 @@ test('videos already queued are not added again', async () => {
   assert.deepEqual(ids(local.data.reviewQueue), ['a', 'b']);
 });
 
+test('a video listed twice in one go is added once', async () => {
+  const { get, local } = withData();
+  assert.equal(await get('addToQueue')([video('a'), video('a'), video('b')]), 2);
+  assert.deepEqual(ids(local.data.reviewQueue), ['a', 'b']);
+});
+
 test('marks can be undone, back to what they were', async () => {
   const { get, local } = withData({ processedItems: { a: 'skipped' } });
   const previous = await get('markItems')(['a', 'b'], 'ignored');

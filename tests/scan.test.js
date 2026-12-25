@@ -150,3 +150,18 @@ test('raising the max video age finds the older videos', async () => {
   await scan();
   assert.deepEqual(queued(), ['a', 'older']);
 });
+
+test('a video on both of a channel\'s pages is queued and counted once', async () => {
+  const { scan, queued, youtube, lastMessage, chrome, local } = setUp({ one: ['a'] });
+  youtube.channels['/@one/streams'] = [lockup('a')];
+  let queuedDuringScan;
+  const { sendMessage } = chrome.runtime;
+  chrome.runtime.sendMessage = (message) => {
+    if (message.action === 'QUEUE_UPDATED') queuedDuringScan ??= ids(local.data.reviewQueue);
+    return sendMessage(message);
+  };
+  await scan();
+  assert.deepEqual(queuedDuringScan, ['a']);
+  assert.deepEqual(queued(), ['a']);
+  assert.match(lastMessage().message, /1 new video /);
+});

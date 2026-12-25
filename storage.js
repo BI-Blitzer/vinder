@@ -187,7 +187,8 @@ function addToQueue(items) {
     const result = await chrome.storage.local.get(StorageKeys.REVIEW_QUEUE);
     const queue = result[StorageKeys.REVIEW_QUEUE] || [];
     const existingIds = new Set(queue.map(item => item.videoId));
-    const newItems = items.filter(item => !existingIds.has(item.videoId));
+    // Adding each id as it's kept: a scan can list the same video twice
+    const newItems = items.filter(item => !existingIds.has(item.videoId) && existingIds.add(item.videoId));
     if (newItems.length > 0) {
       await chrome.storage.local.set({
         [StorageKeys.REVIEW_QUEUE]: [...queue, ...newItems]
