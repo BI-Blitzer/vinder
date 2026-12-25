@@ -637,13 +637,13 @@ async function triggerRun() {
   btn.textContent = 'Stop';
   btn.classList.add('running');
 
+  // The answer comes when the scan ends. None at all means the background was stopped.
   try {
-    chrome.runtime.sendMessage({ action: 'RUN_NOW' });
+    const response = await chrome.runtime.sendMessage({ action: 'RUN_NOW' });
+    if (response?.success === false) throw new Error('it stopped unexpectedly');
   } catch (e) {
     console.error('[vInder] Run failed:', e);
-    scanning = false;
-    btn.textContent = 'Scan';
-    btn.classList.remove('running');
+    if (scanning) showProgress({ phase: 'error', message: `Scan failed: ${e.message}` });
   }
 }
 

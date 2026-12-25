@@ -165,3 +165,18 @@ test('when a push ends its button is ready at once, and an earlier push ending d
   assert.equal(button.textContent, 'Stop');
   assert.equal($('progressPanel').classList.contains('visible'), true);
 });
+
+test('a scan the background never finished does not leave the button stuck', async () => {
+  const { $, chrome, settle } = await loadPanel();
+  // Chrome's answer when the background is stopped or reloaded part-way
+  chrome.runtime.sendMessage = async () => { throw new Error('A listener indicated an asynchronous response, but the message channel closed'); };
+  $('btnRunNow').click().catch(() => {});
+  await settle();
+  assert.equal($('btnRunNow').textContent, 'Scan');
+  assert.match($('progressStatus').textContent, /message channel closed/);
+
+  chrome.runtime.sendMessage = async () => ({ success: false });
+  await $('btnRunNow').click();
+  await settle();
+  assert.equal($('btnRunNow').textContent, 'Scan');
+});
