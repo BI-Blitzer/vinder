@@ -127,3 +127,41 @@ test('Detect and Confirm say when they found nothing', async () => {
   await $('btnConfirmAccount').click();
   assert.deepEqual([$('btnDetectAccounts').textContent, $('btnConfirmAccount').textContent], ['Error', 'Error']);
 });
+
+test('when a scan ends its button is ready at once, and an earlier scan ending does not touch a new one', async () => {
+  const { $, chrome, browser, receive, settle } = await loadPanel();
+  const button = $('btnRunNow');
+  browser.timers.pause(); // the moments after the scan, while its result is still showing
+  await button.click();
+  assert.equal(button.textContent, 'Stop');
+  receive({ action: 'SCRAPE_PROGRESS', phase: 'done', message: 'Done' });
+  assert.equal(button.textContent, 'Scan', 'pressing Stop here would start another scan');
+
+  await button.click();
+  receive({ action: 'SCRAPE_PROGRESS', phase: 'starting', message: 'Checking' });
+  browser.timers.resume();
+  await settle();
+  assert.equal(button.textContent, 'Stop');
+  assert.equal($('progressPanel').classList.contains('visible'), true);
+  assert.deepEqual(chrome.messages.map(message => message.action), ['RUN_NOW', 'RUN_NOW']);
+});
+
+test('when a push ends its button is ready at once, and an earlier push ending does not touch a new one', async () => {
+  const { $, chrome, browser, receive, settle } = await loadPanel({ data: { watchLater: three } });
+  const button = $('btnPushPlaylist');
+  chrome.runtime.sendMessage = () => new Promise(() => {}); // still pushing
+  browser.timers.pause();
+  button.click();
+  await settle();
+  assert.equal(button.textContent, 'Stop');
+  receive({ action: 'PUSH_PROGRESS', phase: 'done', message: 'Done' });
+  assert.equal(button.textContent, '▶ YouTube', 'pressing Stop here would push again');
+
+  button.click();
+  await settle();
+  receive({ action: 'PUSH_PROGRESS', phase: 'starting', message: 'Connecting' });
+  browser.timers.resume();
+  await settle();
+  assert.equal(button.textContent, 'Stop');
+  assert.equal($('progressPanel').classList.contains('visible'), true);
+});

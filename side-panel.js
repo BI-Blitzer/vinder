@@ -1251,8 +1251,33 @@ const progressStatus = document.getElementById('progressStatus');
 const progressCounts = document.getElementById('progressCounts');
 const progressFill = document.getElementById('progressFill');
 
-function showProgress(data) {
+let progressTimer = null;
+
+function openProgress() {
+  clearTimeout(progressTimer); // an earlier result may be about to close it
+  progressFill.style.background = '';
   progressPanel.classList.add('visible');
+}
+
+// Leaves the result up for a moment. The button that started it is ready again at once:
+// one still saying Stop would start another run when pressed.
+function endProgress(phase, button, label) {
+  progressFill.classList.remove('indeterminate');
+  progressFill.style.width = '100%';
+  progressFill.style.background = phase === 'done' ? '#44bb44' : '#ff6666';
+  button.disabled = false;
+  button.textContent = label;
+  button.classList.remove('running');
+  progressTimer = setTimeout(() => {
+    progressPanel.classList.remove('visible');
+    progressFill.style.background = '';
+    progressFill.style.width = '0%';
+    progressCounts.textContent = '';
+  }, 4000);
+}
+
+function showProgress(data) {
+  openProgress();
 
   progressStatus.textContent = data.message || '';
 
@@ -1267,23 +1292,8 @@ function showProgress(data) {
   }
 
   if (data.phase === 'done' || data.phase === 'error') {
-    progressFill.classList.remove('indeterminate');
-    progressFill.style.width = '100%';
-    if (data.phase === 'done') {
-      progressFill.style.background = '#44bb44';
-    } else {
-      progressFill.style.background = '#ff6666';
-    }
     scanning = false;
-    setTimeout(() => {
-      progressPanel.classList.remove('visible');
-      progressFill.style.background = '';
-      progressFill.style.width = '0%';
-      const btn = document.getElementById('btnRunNow');
-      btn.disabled = false;
-      btn.textContent = 'Scan';
-      btn.classList.remove('running');
-    }, 4000);
+    endProgress(data.phase, document.getElementById('btnRunNow'), 'Scan');
   }
 }
 
@@ -1297,7 +1307,7 @@ chrome.runtime.onMessage.addListener((message) => {
   }
   if (message.action === 'PUSH_PROGRESS') {
     // Reuse the progress bar for push updates
-    progressPanel.classList.add('visible');
+    openProgress();
     progressStatus.textContent = message.message || '';
     if (message.total) {
       progressFill.classList.remove('indeterminate');
@@ -1309,27 +1319,14 @@ chrome.runtime.onMessage.addListener((message) => {
       appendPushLog('info', message.message || '');
     }
     if (message.phase === 'done' || message.phase === 'error') {
-      progressFill.classList.remove('indeterminate');
-      progressFill.style.width = '100%';
-      progressFill.style.background = message.phase === 'done' ? '#44bb44' : '#ff6666';
       pushing = false;
+      endProgress(message.phase, document.getElementById('btnPushPlaylist'), '▶ YouTube');
       // Pushed videos have left Watch Later; any that failed stay, and stay selected
       if (watchVisible) renderWatchLater({ keepSelection: true });
 
       // Log result persistently in settings push log
       appendPushLog(message.phase, message.message || '');
       if (settingsVisible) getSettings().then(renderPlaylistInfo);
-
-      setTimeout(() => {
-        progressPanel.classList.remove('visible');
-        progressFill.style.background = '';
-        progressFill.style.width = '0%';
-        progressCounts.textContent = '';
-        const btn = document.getElementById('btnPushPlaylist');
-        btn.disabled = false;
-        btn.textContent = '▶ YouTube';
-        btn.classList.remove('running');
-      }, 4000);
     }
   }
 });
