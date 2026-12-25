@@ -1069,6 +1069,14 @@
       content: ' · ';
     }
 
+    .save-error {
+      padding: 10px 16px;
+      background: #282828;
+      border-top: 1px solid #ff6666;
+      color: #ff6666;
+      font-size: 13px;
+    }
+
     .voice-bar {
       padding: 8px 12px;
       background: #282828;
@@ -1241,6 +1249,9 @@
     <span id="undoBarText"></span>
     <button id="btnUndoBar">Undo</button>
   </div>
+
+  <!-- Shown when a swipe or another change couldn't be saved -->
+  <div class="save-error hidden" id="saveError" role="alert"></div>
 
   <!-- What voice control is doing -->
   <div class="voice-bar hidden" id="voiceBar" role="status"></div>

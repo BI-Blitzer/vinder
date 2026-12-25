@@ -35,6 +35,31 @@ function inOrder(task) {
   return run;
 }
 
+const saveError = document.getElementById('saveError');
+
+// Like inOrder, for a change the screen already shows. If it can't be saved, says so and goes
+// back to what is stored, with videoId (the card it was done on) as the current card.
+function save(task, videoId) {
+  saveError.classList.add('hidden');
+  return inOrder(async () => {
+    try {
+      await task();
+    } catch (err) {
+      console.error('[vInder] Not saved:', err);
+      saveError.textContent = /quota/i.test(err.message)
+        ? 'Not saved: storage is full. Tidy Up Stored Data in Settings can make room.'
+        : `Not saved: ${err.message}`;
+      saveError.classList.remove('hidden');
+      await refreshQueue(isWaiting(videoId) ? undefined : videoId);
+    }
+  });
+}
+
+// Whether a video is the current card or still to come
+function isWaiting(videoId) {
+  return queue.findIndex(item => item.videoId === videoId) >= currentIndex;
+}
+
 function loadQueue(resetPosition = true) {
   return inOrder(async () => {
     if (resetPosition) {
@@ -217,15 +242,23 @@ function handleAction(action) {
   currentIndex++;
   updateUI();
 
-  return inOrder(async () => {
+  return save(async () => {
     pushUndo(await saveAction(item, action));
-  });
+    // Swiped just after one that couldn't be saved, whose return brought this one back too
+    if (isWaiting(item.videoId)) await refreshQueue();
+  }, item.videoId);
 }
 
 // Returns the undo entry, for revertAction
 async function saveAction(item, action) {
   const addedToWatch = action === 'watched' && await addToWatchLater(item);
-  const previous = await markItems([item.videoId], action);
+  let previous;
+  try {
+    previous = await markItems([item.videoId], action);
+  } catch (err) {
+    if (addedToWatch) await removeFromWatchLater([item.videoId]);
+    throw err;
+  }
   return { action, videoId: item.videoId, count: 1, previous, addedToWatch };
 }
 
@@ -248,12 +281,12 @@ function pushUndo(entry) {
 
 function undoLast() {
   undosPending++;
-  return inOrder(async () => {
+  return save(async () => {
     if (undoStack.length === 0) return;
-    const last = undoStack.pop();
-    chrome.storage.session.set({ undoStack });
-
+    const last = undoStack.at(-1);
     await revertAction(last);
+    undoStack.pop();
+    chrome.storage.session.set({ undoStack });
     if (last.addedToWatch && watchVisible) renderWatchLater();
 
     // Reload from storage so the restored videos reappear, back on the same card
@@ -283,10 +316,11 @@ function toggleFavourite() {
   const item = queue[currentIndex];
   if (!item?.channelId) return;
   const favourite = !favourites[item.channelId];
+  favourites = { ...favourites }; // it may be the default settings' own object
   if (favourite) favourites[item.channelId] = item.channelName;
   else delete favourites[item.channelId];
   updateUI();
-  return inOrder(async () => {
+  return save(async () => {
     await setChannelPreference(item, favourite ? 'favourite' : null);
     await refreshQueue(); // its other videos move up next
   });
@@ -301,12 +335,12 @@ function muteChannel() {
   const count = queue.slice(currentIndex).filter(other => other.channelId === channelId).length;
   queue = queue.filter((other, i) => i < currentIndex || other.channelId !== channelId);
   updateUI();
-  return inOrder(async () => {
+  return save(async () => {
     const channel = { channelId, channelName };
     const previousPreference = await setChannelPreference(channel, 'muted');
     pushUndo({ action: 'muted', videoId, count, channel, previousPreference });
     await refreshQueue();
-  });
+  }, videoId);
 }
 
 btnFavourite.addEventListener('click', toggleFavourite);
@@ -819,12 +853,12 @@ function clearFromQueue(kind) {
   queue = queue.filter((item, i) => i < currentIndex || !cleared.has(item.videoId));
   updateUI();
 
-  return inOrder(async () => {
+  return save(async () => {
     const previous = await markItems(ids, 'ignored');
     pushUndo({ action: 'cleared', videoId: currentVideoId, count: ids.length, previous });
     // A reload that was already under way may have brought them back
     await refreshQueue();
-  });
+  }, currentVideoId);
 }
 
 document.getElementById('btnClearMenu').addEventListener('click', toggleClearPanel);

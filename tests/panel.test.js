@@ -264,3 +264,57 @@ test('Reset Snapshots keeps what was reviewed known, and empties the scan log', 
   assert.deepEqual(local.data.channelSnapshots, { '@one': { lastVideoIds: ['a'], lastRun: 5 } });
   assert.deepEqual(local.data.scrapeLog, []);
 });
+
+// Chrome refuses to save once storage is full
+const full = key => changes => key in changes;
+
+test('a swipe that could not be saved says so and brings the card back', async () => {
+  const { key, waiting, local, $ } = await loadPanel({ data: { reviewQueue: three } });
+  local.refuse = full('processedItems');
+  await key('w');
+  assert.deepEqual(waiting(), ['a', 'b', 'c']);
+  assert.match($('saveError').textContent, /^Not saved: storage is full/);
+  assert.equal($('saveError').classList.contains('hidden'), false);
+  assert.deepEqual(local.data.watchLater, [], 'not left in Watch Later either');
+
+  local.refuse = null;
+  await key('x');
+  assert.deepEqual(waiting(), ['b', 'c']);
+  assert.equal($('saveError').classList.contains('hidden'), true);
+  await key('z');
+  assert.deepEqual(waiting(), ['a', 'b', 'c']);
+});
+
+test('of several quick swipes, only the ones that were not saved come back', async () => {
+  const { get, waiting, local, settle, $ } = await loadPanel({ data: { reviewQueue: [...three, video('d')] } });
+  let writes = 0;
+  local.refuse = changes => 'processedItems' in changes && ++writes !== 2; // only the second is saved
+  for (let i = 0; i < 3; i++) get('handleAction')('ignored');
+  await settle(100);
+  assert.deepEqual(waiting(), ['a', 'c', 'd']);
+  assert.equal($('saveError').classList.contains('hidden'), false);
+});
+
+test('a clear, mute, favourite or undo that could not be saved says so and changes nothing', async () => {
+  const { key, waiting, local, get, $ } = await loadPanel({ data: { reviewQueue: three } });
+  const failed = () => {
+    const shown = !$('saveError').classList.contains('hidden');
+    $('saveError').classList.add('hidden');
+    return shown;
+  };
+  local.refuse = () => true;
+  for (const press of [['X', { shiftKey: true }], ['m'], ['f']]) {
+    await key(...press);
+    assert.deepEqual([failed(), waiting()], [true, ['a', 'b', 'c']], press[0]);
+  }
+  assert.deepEqual(get('favourites'), {});
+
+  local.refuse = null;
+  await key('x');
+  local.refuse = () => true;
+  await key('z');
+  assert.deepEqual([failed(), waiting()], [true, ['b', 'c']]);
+  local.refuse = null;
+  await key('z');
+  assert.deepEqual(waiting(), ['a', 'b', 'c']);
+});
