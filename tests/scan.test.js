@@ -217,3 +217,11 @@ test('scanning with the panel closed leaves no errors behind', async () => {
   await scan();
   assert.deepEqual(unhandled, []);
 });
+
+test('stopping while subscriptions are being read says so, not that something failed', async () => {
+  const { scan, send, youtube, lastMessage, local } = setUp({ one: ['a'] });
+  youtube.answer = async ({ path }) => { if (path === 'guide') await send({ action: 'STOP_SCAN' }); };
+  await scan();
+  assert.deepEqual([lastMessage().phase, lastMessage().message], ['done', 'Stopped — 0 videos from 0 channels']);
+  assert.deepEqual(local.data.scrapeLog[0].errors, []);
+});

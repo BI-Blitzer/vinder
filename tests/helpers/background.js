@@ -76,7 +76,9 @@ function loadBackground(data = {}, { browser = createBrowser(), youtube = create
   chrome.scripting.executeScript = async ({ target, func, args = [] }) => {
     await chrome.tabs.get(target.tabId);
     if (!func) return [{ result: { type: 'videos', items: [] } }]; // content-scraper.js, on an empty page
-    return [{ result: structuredClone(await func(...structuredClone(args))) }];
+    const result = await func(...structuredClone(args));
+    if (!chrome.openTabs.has(target.tabId)) throw new Error('The tab was closed.');
+    return [{ result: structuredClone(result) }];
   };
 
   // YouTube's own page makes a signed-in request as it loads

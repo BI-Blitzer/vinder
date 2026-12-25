@@ -158,3 +158,13 @@ test('when YouTube makes no signed-in request in the background, the tab is show
   assert.equal(shown, true);
   assert.deepEqual(local.data.settings.playlistIds, { 'Test user': 'PLnew1' });
 });
+
+test('stopping while the playlist is being read says so, not that something failed', async () => {
+  const { push, send, youtube, left, lastMessage } = setUp(list('a'), remembered);
+  youtube.playlists.PL1 = [];
+  youtube.answer = async ({ path }) => { if (path === 'browse') await send({ action: 'STOP_PUSH' }); };
+  await push();
+  assert.equal(lastMessage().phase, 'done');
+  assert.match(lastMessage().message, /^Stopped — 0 cleared/);
+  assert.deepEqual(left(), ['a']);
+});

@@ -656,6 +656,11 @@ async function runScrape() {
   scrapeAborted = false;
 
   const logEntry = { timestamp: Date.now(), channelsProcessed: 0, newItemsFound: 0, errors: [], channelResults: [] };
+  // Stopping closes the tab, so whatever was using it fails; that isn't worth reporting
+  const sendStopped = () => sendProgress({
+    phase: 'done', message: `Stopped — ${logEntry.newItemsFound} videos from ${logEntry.channelsProcessed} channels`,
+    percent: 100, newItems: logEntry.newItemsFound
+  });
 
   // Remembered so focus can go back to it if a backup tab ever has to be shown
   await rememberUserTab();
@@ -676,7 +681,10 @@ async function runScrape() {
 
   try {
     // Step 1: Which channels have new videos (one background tab)
-    const sidebar = await readSubscriptions(message => sendProgress({ phase: 'reading_sidebar', message }));
+    const sidebar = await readSubscriptions(message => {
+      if (!scrapeAborted) sendProgress({ phase: 'reading_sidebar', message });
+    });
+    if (scrapeAborted) { sendStopped(); return; }
     logEntry.subscriptionsRead = sidebar.method || null;
     if (sidebar.guideError) logEntry.errors.push(`Read the sidebar instead: ${sidebar.guideError}`);
 
@@ -733,12 +741,12 @@ async function runScrape() {
       }
     }
 
-    const msg = scrapeAborted
-      ? `Stopped — ${logEntry.newItemsFound} videos from ${logEntry.channelsProcessed} channels`
-      : `Done — ${logEntry.newItemsFound} new video${logEntry.newItemsFound !== 1 ? 's' : ''} from ${logEntry.channelsProcessed} channels`;
+    if (scrapeAborted) { sendStopped(); return; }
+    const msg = `Done — ${logEntry.newItemsFound} new video${logEntry.newItemsFound !== 1 ? 's' : ''} from ${logEntry.channelsProcessed} channels`;
     sendProgress({ phase: 'done', message: msg, percent: 100, newItems: logEntry.newItemsFound });
 
   } catch (err) {
+    if (scrapeAborted) { sendStopped(); return; }
     logEntry.errors.push(`Fatal: ${err.message}`);
     console.error('[vInder] Fatal error:', err);
     sendProgress({ phase: 'error', message: `Error: ${err.message}` });
@@ -1208,6 +1216,11 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     sendPushProgress({ phase: results.failed && !results.saved ? 'error' : 'done', message: msg, percent: 100 });
 
   } catch (err) {
+    if (pushAborted) {
+      // Stopping closes the tab, so whatever was using it fails; that isn't worth reporting
+      sendPushProgress({ phase: 'done', message: `Stopped — ${results.saved} cleared from Watch Later`, percent: 100 });
+      return results;
+    }
     results.errors.push(err.message);
     sendPushProgress({ phase: 'error', message: `Error: ${err.message}` });
   } finally {
