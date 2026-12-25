@@ -1391,11 +1391,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'DETECT_ACCOUNTS') {
     detectYouTubeAccounts().then(async r => {
       await updateSettings(s => {
-        s.accountNames = r.accounts || [];
+        if (!r.accounts?.length) return {}; // the menu couldn't be read: keep what's known
+        s.accountNames = r.accounts;
         // Preserve confirmed name if it still exists in the new list; update its index.
         // This prevents re-runs of Detect from losing the user's selection.
         if (s.confirmedAccountName) {
-          const match = (r.accounts || []).find(a => a.name === s.confirmedAccountName);
+          const match = r.accounts.find(a => a.name === s.confirmedAccountName);
           if (match) {
             s.accountIndex = match.index; // refresh index in case it shifted
           } else {

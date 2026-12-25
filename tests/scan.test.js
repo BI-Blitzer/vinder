@@ -225,3 +225,11 @@ test('stopping while subscriptions are being read says so, not that something fa
   assert.deepEqual([lastMessage().phase, lastMessage().message], ['done', 'Stopped — 0 videos from 0 channels']);
   assert.deepEqual(local.data.scrapeLog[0].errors, []);
 });
+
+test('a Detect that finds nothing keeps the accounts found before', async () => {
+  const accountNames = [{ index: 0, name: 'First' }, { index: 1, name: 'Second' }];
+  const { send, local } = setUp({}, { settings: { accountNames, accountIndex: 1, confirmedAccountName: 'Second' } });
+  assert.deepEqual(await send({ action: 'DETECT_ACCOUNTS' }), { accounts: [] });
+  const { settings } = local.data;
+  assert.deepEqual([settings.accountNames, settings.accountIndex, settings.confirmedAccountName], [accountNames, 1, 'Second']);
+});
