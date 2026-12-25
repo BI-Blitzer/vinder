@@ -131,3 +131,13 @@ test('an ignored video stays gone after its page could not be read', async () =>
   await scan();
   assert.deepEqual(queued(), ['b']);
 });
+
+test('new videos that could not be saved are found again by the next scan', async () => {
+  const { scan, queued, local } = setUp({ one: ['a'] });
+  local.refuse = changes => 'reviewQueue' in changes;
+  await scan();
+  assert.deepEqual(queued(), []);
+  local.refuse = null;
+  await scan();
+  assert.deepEqual(queued(), ['a']);
+});

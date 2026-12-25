@@ -614,15 +614,16 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
     old: skipOld
   });
 
-  // Forgetting a video that is still on the channel would bring it back once reviewed
-  await saveSnapshot(channel.channelId, complete ? currentIds : [...new Set([...currentIds, ...previousIds])]);
-
   let added = 0;
   if (newItems.length > 0) {
     added = await addToQueue(newItems);
     logEntry.newItemsFound += added;
     try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
   }
+
+  // Only once they're queued: a known video is never queued again.
+  // Forgetting a video that is still on the channel would bring it back once reviewed.
+  await saveSnapshot(channel.channelId, complete ? currentIds : [...new Set([...currentIds, ...previousIds])]);
 
   return { newCount: added, usedTab };
 }
