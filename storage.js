@@ -187,7 +187,8 @@ function addToQueue(items) {
     const result = await chrome.storage.local.get(StorageKeys.REVIEW_QUEUE);
     const queue = result[StorageKeys.REVIEW_QUEUE] || [];
     const existingIds = new Set(queue.map(item => item.videoId));
-    const newItems = items.filter(item => !existingIds.has(item.videoId));
+    // Adding each id as it's kept: a scan can list the same video twice
+    const newItems = items.filter(item => !existingIds.has(item.videoId) && existingIds.add(item.videoId));
     if (newItems.length > 0) {
       await chrome.storage.local.set({
         [StorageKeys.REVIEW_QUEUE]: [...queue, ...newItems]
@@ -207,7 +208,7 @@ function storePublishedDates() {
   });
 }
 
-// Queued streams that were live or scheduled get their real date once YouTube shows it,
+// Queued streams are marked live while they are, and get their real date once YouTube shows it,
 // and videos queued before lengths were read (or while live) get their length
 function updatePublishedDates(scannedItems) {
   return withWriteLock(async () => {
@@ -221,11 +222,14 @@ function updatePublishedDates(scannedItems) {
         item.duration = scanned.duration;
         changed++;
       }
+      if (scanned && !!scanned.isLive !== !!item.isLive) {
+        item.isLive = !!scanned.isLive;
+        changed++;
+      }
       const unsettled = item.publishedAt === null || item.publishedAt > Date.now();
       if (!unsettled || !scanned?.publishedAt || scanned.publishedAt === item.publishedAt) continue;
       item.publishedAt = scanned.publishedAt;
       item.publishedLabel = scanned.publishedLabel;
-      item.isLive = scanned.isLive;
       changed++;
     }
     if (changed > 0) {
@@ -444,6 +448,23 @@ function saveSnapshot(channelId, videoIds) {
   });
 }
 
+// Forgets the videos seen so far, so the next scan finds them again. Reviewed ones and those
+// still queued stay noted: the tidy-up drops a mark once nothing refers to its video.
+function resetSnapshots() {
+  return withWriteLock(async () => {
+    const data = await chrome.storage.local.get([StorageKeys.PROCESSED_ITEMS, StorageKeys.REVIEW_QUEUE]);
+    const keep = new Set((data[StorageKeys.REVIEW_QUEUE] || []).map(item => item.videoId));
+    for (const [id, status] of Object.entries(data[StorageKeys.PROCESSED_ITEMS] || {})) {
+      if (status === 'watched' || status === 'ignored') keep.add(id);
+    }
+    const snapshots = await getSnapshots();
+    for (const snapshot of Object.values(snapshots)) {
+      snapshot.lastVideoIds = (snapshot.lastVideoIds || []).filter(id => keep.has(id));
+    }
+    await chrome.storage.local.set({ [StorageKeys.CHANNEL_SNAPSHOTS]: snapshots, [StorageKeys.SCRAPE_LOG]: [] });
+  });
+}
+
 async function getWatchLater() {
   const result = await chrome.storage.local.get(StorageKeys.WATCH_LATER);
   return result[StorageKeys.WATCH_LATER] || [];
@@ -529,7 +550,7 @@ function readBackup(text) {
       type: raw.type === 'stream' ? 'stream' : 'video',
       isLive: raw.isLive === true,
       watchedPercent: Number.isFinite(raw.watchedPercent) ? Math.min(100, Math.max(0, raw.watchedPercent)) : 0,
-      duration: /^\d{1,3}(:\d{2}){1,2}$/.test(raw.duration) ? raw.duration : '',
+      duration: /^\d{1,3}(:\d{2}){1,2}$/.test(raw.duration) ? string(raw.duration) : '', // a list can pass too
       channelName: string(raw.channelName),
       channelId: string(raw.channelId)
     };
@@ -593,6 +614,6 @@ if (typeof module !== 'undefined') {
     updateWatchedPercents, getVideosWithoutLength, storeLengths, isWatched, parsePublishedLabel, getPublishedTime, getPublishedText,
     withPublishedAt, storePublishedDates, updatePublishedDates,
     getWatchLater, addToWatchLater, removeFromWatchLater,
-    getSnapshots, saveSnapshot, addScrapeLog, getScrapeLog
+    getSnapshots, saveSnapshot, resetSnapshots, addScrapeLog, getScrapeLog
   };
 }

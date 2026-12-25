@@ -1069,6 +1069,14 @@
       content: ' · ';
     }
 
+    .save-error {
+      padding: 10px 16px;
+      background: #282828;
+      border-top: 1px solid #ff6666;
+      color: #ff6666;
+      font-size: 13px;
+    }
+
     .voice-bar {
       padding: 8px 12px;
       background: #282828;
@@ -1242,6 +1250,9 @@
     <button id="btnUndoBar">Undo</button>
   </div>
 
+  <!-- Shown when a swipe or another change couldn't be saved -->
+  <div class="save-error hidden" id="saveError" role="alert"></div>
+
   <!-- What voice control is doing -->
   <div class="voice-bar hidden" id="voiceBar" role="status"></div>
 
@@ -1374,7 +1385,7 @@
         </div>
       </div>
       <button class="btn-primary" id="btnClearSnapshots" style="font-size: 13px; padding: 8px 16px; background: #ff4444;">Reset Snapshots</button>
-      <span style="font-size: 11px; color: #888; margin-left: 8px;">Clears channel history so next scan treats all videos as new</span>
+      <span style="font-size: 11px; color: #888; margin-left: 8px;">Clears channel history so the next scan treats every video you haven't reviewed as new</span>
     </div>
   </div>
 

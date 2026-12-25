@@ -32,8 +32,13 @@ function shuffleArray(arr) {
 
 // --- Progress messaging ---
 
+// Fails when the panel is closed, which is fine
+function tellPanel(message) {
+  chrome.runtime.sendMessage(message).catch(() => {});
+}
+
 function sendProgress(data) {
-  try { chrome.runtime.sendMessage({ action: 'SCRAPE_PROGRESS', ...data }); } catch (e) {}
+  tellPanel({ action: 'SCRAPE_PROGRESS', ...data });
 }
 
 // --- Tab helpers ---
@@ -357,7 +362,7 @@ async function refreshWatched() {
   const percents = extractWatchedPercents(html);
   const updated = await updateWatchedPercents(percents);
   if (updated > 0) {
-    try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+    tellPanel({ action: 'QUEUE_UPDATED' });
   }
   console.log(`[vInder] History: ${Object.keys(percents).length} watched videos, ${updated} queued videos updated`);
   return { percents, updated };
@@ -433,7 +438,7 @@ async function fetchChannelPage(channelUrl, pageType) {
       console.warn(`[vInder] Could not read ${url}`);
       return null;
     }
-    return { type: pageType, items: result.items };
+    return { type: pageType, items: result.items, missingTab: !!result.missingTab };
   } catch (err) {
     console.warn(`[vInder] Fetch failed: ${url}:`, err.message);
     return null;
@@ -443,6 +448,7 @@ async function fetchChannelPage(channelUrl, pageType) {
 // --- Video lengths for videos queued before lengths were read ---
 
 const LENGTH_PAGES_PER_RUN = 150; // video pages are about 1 MB each; the rest wait for the next run
+const LENGTHS_PER_SAVE = 5;
 let fillingLengths = null;
 
 // Fills in lengths for the queue and Watch Later without opening tabs: each channel's
@@ -453,6 +459,14 @@ function fillInLengths() {
       const missing = await getVideosWithoutLength();
       if (missing.length === 0) return { filled: 0, left: 0 };
       const lengths = {};
+      const checked = []; // answered, but no length
+      let filled = 0;
+      // Saved along the way: the browser stops the background after 30 seconds without a
+      // chrome.* call, which these calls also prevent
+      const save = async () => {
+        const count = await storeLengths(lengths, checked);
+        filled += count; // on its own line: several saves can be waiting at once
+      };
       const wanted = new Set(missing.map(item => item.videoId));
       const found = () => missing.filter(item => lengths[item.videoId] !== undefined).length;
 
@@ -465,23 +479,25 @@ function fillInLengths() {
             if (wanted.has(item.videoId) && item.duration) lengths[item.videoId] = item.duration;
           }
         }
+        await save();
       });
       console.log(`[vInder] Lengths: ${found()} of ${missing.length} from ${channels.length} channel pages`);
 
       const remaining = missing.filter(item => lengths[item.videoId] === undefined);
-      const checked = [];
+      let asked = 0;
       await inBatches(remaining.slice(0, LENGTH_PAGES_PER_RUN), 3, async item => {
         const length = await fetchVideoLength(item.videoId);
         if (length) lengths[item.videoId] = length;
-        else if (length !== undefined) checked.push(item.videoId); // answered, but no length
+        else if (length !== undefined) checked.push(item.videoId);
+        if (++asked % LENGTHS_PER_SAVE === 0) await save();
         await randomDelay(200, 500);
       });
 
-      const filled = await storeLengths(lengths, checked);
+      await save();
       const left = missing.length - found() - checked.length;
       console.log(`[vInder] Lengths: ${filled} filled in, ${left} still to look up`);
       if (filled > 0) {
-        try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+        tellPanel({ action: 'QUEUE_UPDATED' });
       }
       return { filled, left };
     } finally {
@@ -553,15 +569,19 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   const pageTypes = ['videos', 'streams'];
   const fetched = await Promise.all(pageTypes.map(pageType => fetchChannelPage(channel.channelUrl, pageType)));
   let usedTab = false;
+  let complete = true; // false if stopped, or a page may not have been read properly
 
   for (let k = 0; k < pageTypes.length; k++) {
-    if (scrapeAborted) break;
+    if (scrapeAborted) { complete = false; break; }
     let data = fetched[k];
     if (!data) {
       usedTab = true;
+      complete = false;
       logEntry.tabFallbacks = (logEntry.tabFallbacks || 0) + 1;
       data = await scrapeChannelPage(channel.channelUrl, pageTypes[k]);
       await randomDelay(500, 1000);
+    } else if (!data.items.length && !data.missingTab) {
+      complete = false; // a page without videos may be one whose layout YouTube has changed
     }
     if (data?.items) {
       data.items.forEach(item => {
@@ -572,6 +592,7 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
       scraped.push(...data.items);
     }
   }
+  if (!scraped.length) complete = false;
 
   const now = Date.now();
   const allItems = scraped.map(item => withPublishedAt({ ...item, addedAt: now }));
@@ -589,17 +610,22 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   const snapshots = await getSnapshots();
   const snapshot = snapshots[channel.channelId];
   const previousIds = new Set(snapshot?.lastVideoIds || []);
-  const currentIds = allItems.map(i => i.videoId);
 
-  const processedResult = await chrome.storage.local.get(StorageKeys.PROCESSED_ITEMS);
-  const processedItems = processedResult[StorageKeys.PROCESSED_ITEMS] || {};
+  const stored = await chrome.storage.local.get([StorageKeys.PROCESSED_ITEMS, StorageKeys.REVIEW_QUEUE]);
+  const processedItems = stored[StorageKeys.PROCESSED_ITEMS] || {};
+  const queuedIds = new Set((stored[StorageKeys.REVIEW_QUEUE] || []).map(item => item.videoId));
 
   const newItems = [];
+  const tooOld = new Set(); // not noted as known, so they turn up if the max age is raised
   let skipKnown = 0, skipProcessed = 0, skipOld = 0;
   for (const item of allItems) {
     if (previousIds.has(item.videoId)) { skipKnown++; continue; }
     if (processedItems[item.videoId] === 'watched' || processedItems[item.videoId] === 'ignored') { skipProcessed++; continue; }
-    if (item.publishedAt && now - item.publishedAt > maxAgeMs) { skipOld++; continue; }
+    if (item.publishedAt && now - item.publishedAt > maxAgeMs) {
+      skipOld++;
+      if (!queuedIds.has(item.videoId)) tooOld.add(item.videoId);
+      continue;
+    }
     newItems.push(item);
   }
   console.log(`[vInder] Delta: ${allItems.length} total, ${newItems.length} new, ${skipKnown} known, ${skipProcessed} processed, ${skipOld} old`);
@@ -612,14 +638,17 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
     old: skipOld
   });
 
-  await saveSnapshot(channel.channelId, currentIds);
-
   let added = 0;
   if (newItems.length > 0) {
     added = await addToQueue(newItems);
     logEntry.newItemsFound += added;
-    try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+    tellPanel({ action: 'QUEUE_UPDATED' });
   }
+
+  // Only once they're queued: a known video is never queued again.
+  // Forgetting a video that is still on the channel would bring it back once reviewed.
+  const currentIds = allItems.map(i => i.videoId).filter(id => !tooOld.has(id));
+  await saveSnapshot(channel.channelId, complete ? currentIds : [...new Set([...currentIds, ...previousIds])]);
 
   return { newCount: added, usedTab };
 }
@@ -635,6 +664,12 @@ async function runScrape() {
   scrapeAborted = false;
 
   const logEntry = { timestamp: Date.now(), channelsProcessed: 0, newItemsFound: 0, errors: [], channelResults: [] };
+  let ending = null; // the last message: sent once another scan can start, as the panel may ask at once
+  // Stopping closes the tab, so whatever was using it fails; that isn't worth reporting
+  const stopped = () => ({
+    phase: 'done', message: `Stopped — ${logEntry.newItemsFound} videos from ${logEntry.channelsProcessed} channels`,
+    percent: 100, newItems: logEntry.newItemsFound
+  });
 
   // Remembered so focus can go back to it if a backup tab ever has to be shown
   await rememberUserTab();
@@ -655,13 +690,16 @@ async function runScrape() {
 
   try {
     // Step 1: Which channels have new videos (one background tab)
-    const sidebar = await readSubscriptions(message => sendProgress({ phase: 'reading_sidebar', message }));
+    const sidebar = await readSubscriptions(message => {
+      if (!scrapeAborted) sendProgress({ phase: 'reading_sidebar', message });
+    });
+    if (scrapeAborted) { ending = stopped(); return; }
     logEntry.subscriptionsRead = sidebar.method || null;
     if (sidebar.guideError) logEntry.errors.push(`Read the sidebar instead: ${sidebar.guideError}`);
 
     if (sidebar.error) {
       logEntry.errors.push(sidebar.error);
-      sendProgress({ phase: 'error', message: sidebar.error });
+      ending = { phase: 'error', message: sidebar.error };
       return;
     }
 
@@ -670,7 +708,7 @@ async function runScrape() {
     const muted = sidebar.channels.length - channels.length;
     const mutedNote = muted ? ` (${muted} muted)` : '';
     if (channels.length === 0) {
-      sendProgress({ phase: 'done', message: `No channels with new content${mutedNote}`, percent: 100 });
+      ending = { phase: 'done', message: `No channels with new content${mutedNote}`, percent: 100 };
       return;
     }
 
@@ -712,23 +750,25 @@ async function runScrape() {
       }
     }
 
-    const msg = scrapeAborted
-      ? `Stopped — ${logEntry.newItemsFound} videos from ${logEntry.channelsProcessed} channels`
-      : `Done — ${logEntry.newItemsFound} new video${logEntry.newItemsFound !== 1 ? 's' : ''} from ${logEntry.channelsProcessed} channels`;
-    sendProgress({ phase: 'done', message: msg, percent: 100, newItems: logEntry.newItemsFound });
+    if (scrapeAborted) { ending = stopped(); return; }
+    const msg = `Done — ${logEntry.newItemsFound} new video${logEntry.newItemsFound !== 1 ? 's' : ''} from ${logEntry.channelsProcessed} channels`;
+    ending = { phase: 'done', message: msg, percent: 100, newItems: logEntry.newItemsFound };
 
   } catch (err) {
+    if (scrapeAborted) { ending = stopped(); return; }
     logEntry.errors.push(`Fatal: ${err.message}`);
     console.error('[vInder] Fatal error:', err);
-    sendProgress({ phase: 'error', message: `Error: ${err.message}` });
+    ending = { phase: 'error', message: `Error: ${err.message}` };
   } finally {
     await forceCloseAllScrapeTabs();
     userTabId = null;
     scrapeInProgress = false;
-    await addScrapeLog(logEntry);
+    if (ending) sendProgress(ending);
+    // If storage is full, the tidy-up below is what makes room again
+    await addScrapeLog(logEntry).catch(err => console.warn('[vInder] Scan log not saved:', err.message));
     await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
     console.log('[vInder] Scan complete:', logEntry);
-    try { chrome.runtime.sendMessage({ action: 'QUEUE_UPDATED' }); } catch (e) {}
+    tellPanel({ action: 'QUEUE_UPDATED' });
     fillInLengths().catch(err => console.warn('[vInder] Filling in lengths failed:', err.message));
   }
 }
@@ -739,7 +779,7 @@ let pushInProgress = false;
 let pushAborted = false;
 
 function sendPushProgress(data) {
-  try { chrome.runtime.sendMessage({ action: 'PUSH_PROGRESS', ...data }); } catch (e) {}
+  tellPanel({ action: 'PUSH_PROGRESS', ...data });
 }
 
 // Capture the exact InnerTube request BODY that YouTube builds for this session/channel.
@@ -1006,6 +1046,7 @@ async function pushToYouTubePlaylist(videos, playlistName) {
 
   const results = { saved: 0, failed: 0, errors: [] };
   let ytTab = null;
+  let ending = null; // the last message: sent once another push can start, as the panel may ask at once
 
   try {
     const settings0 = await getSettings();
@@ -1029,7 +1070,7 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     // Get auth credentials
     const auth = await sessionAuth(session);
     if (!auth) {
-      sendPushProgress({ phase: 'error', message: 'Could not get YouTube auth — are you logged in?' });
+      ending = { phase: 'error', message: 'Could not get YouTube auth — are you logged in?' };
       return { error: 'Auth failed' };
     }
 
@@ -1098,7 +1139,7 @@ async function pushToYouTubePlaylist(videos, playlistName) {
       const created = await createPlaylist(ytTab.id, currentAuth, playlistName, video.videoId);
       if (!created?.playlistId) {
         const detail = created?.raw ? ` (HTTP ${created?.status}: ${created?.raw})` : ` (HTTP ${created?.status ?? '?'})`;
-        sendPushProgress({ phase: 'error', message: `Failed to create playlist${detail}` });
+        ending = { phase: 'error', message: `Failed to create playlist${detail}` };
         return false;
       }
       playlistId = created.playlistId;
@@ -1183,14 +1224,20 @@ async function pushToYouTubePlaylist(videos, playlistName) {
     const msg = pushAborted
       ? `Stopped — ${added}, cleared from Watch Later${link}`
       : `Done — ${added} and cleared from Watch Later${results.failed ? ', ' + results.failed + ' failed and kept' + firstErr : ''}${link}`;
-    sendPushProgress({ phase: results.failed && !results.saved ? 'error' : 'done', message: msg, percent: 100 });
+    ending = { phase: results.failed && !results.saved ? 'error' : 'done', message: msg, percent: 100 };
 
   } catch (err) {
+    if (pushAborted) {
+      // Stopping closes the tab, so whatever was using it fails; that isn't worth reporting
+      ending = { phase: 'done', message: `Stopped — ${results.saved} cleared from Watch Later`, percent: 100 };
+      return results;
+    }
     results.errors.push(err.message);
-    sendPushProgress({ phase: 'error', message: `Error: ${err.message}` });
+    ending = { phase: 'error', message: `Error: ${err.message}` };
   } finally {
     if (ytTab) await closeTab(ytTab.id);
     pushInProgress = false;
+    if (ending) sendPushProgress(ending);
   }
 
   return results;
@@ -1294,7 +1341,7 @@ async function runDiagnostics() {
 // --- Lifecycle ---
 
 chrome.runtime.onInstalled.addListener(async () => {
-  await storePublishedDates();
+  await storePublishedDates().catch(err => console.warn('[vInder] Dates not saved:', err.message));
   await reconcileData().catch(err => console.warn('[vInder] Tidy-up failed:', err.message));
   console.log('[vInder] Installed — use Scan button to run');
   fillInLengths().catch(err => console.warn('[vInder] Filling in lengths failed:', err.message));
@@ -1319,7 +1366,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'STOP_SCAN') {
     scrapeAborted = true;
     forceCloseAllScrapeTabs();
-    sendResponse({ success: true });
+    sendResponse({ inProgress: scrapeInProgress });
     return false;
   }
   if (message.action === 'GET_SCRAPE_STATUS') {
@@ -1338,7 +1385,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'STOP_PUSH') {
     pushAborted = true;
     closeTabs([...pushTabs]);
-    sendResponse({ success: true });
+    sendResponse({ inProgress: pushInProgress });
+    return false;
+  }
+  if (message.action === 'GET_PUSH_STATUS') {
+    sendResponse({ inProgress: pushInProgress });
     return false;
   }
   if (message.action === 'TIDY_DATA') {
@@ -1356,11 +1407,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'DETECT_ACCOUNTS') {
     detectYouTubeAccounts().then(async r => {
       await updateSettings(s => {
-        s.accountNames = r.accounts || [];
+        if (!r.accounts?.length) return {}; // the menu couldn't be read: keep what's known
+        s.accountNames = r.accounts;
         // Preserve confirmed name if it still exists in the new list; update its index.
         // This prevents re-runs of Detect from losing the user's selection.
         if (s.confirmedAccountName) {
-          const match = (r.accounts || []).find(a => a.name === s.confirmedAccountName);
+          const match = r.accounts.find(a => a.name === s.confirmedAccountName);
           if (match) {
             s.accountIndex = match.index; // refresh index in case it shifted
           } else {

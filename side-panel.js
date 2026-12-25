@@ -35,6 +35,31 @@ function inOrder(task) {
   return run;
 }
 
+const saveError = document.getElementById('saveError');
+
+// Like inOrder, for a change the screen already shows. If it can't be saved, says so and goes
+// back to what is stored, with videoId (the card it was done on) as the current card.
+function save(task, videoId) {
+  saveError.classList.add('hidden');
+  return inOrder(async () => {
+    try {
+      await task();
+    } catch (err) {
+      console.error('[vInder] Not saved:', err);
+      saveError.textContent = /quota/i.test(err.message)
+        ? 'Not saved: storage is full. Tidy Up Stored Data in Settings can make room.'
+        : `Not saved: ${err.message}`;
+      saveError.classList.remove('hidden');
+      await refreshQueue(isWaiting(videoId) ? undefined : videoId);
+    }
+  });
+}
+
+// Whether a video is the current card or still to come
+function isWaiting(videoId) {
+  return queue.findIndex(item => item.videoId === videoId) >= currentIndex;
+}
+
 function loadQueue(resetPosition = true) {
   return inOrder(async () => {
     if (resetPosition) {
@@ -217,15 +242,23 @@ function handleAction(action) {
   currentIndex++;
   updateUI();
 
-  return inOrder(async () => {
+  return save(async () => {
     pushUndo(await saveAction(item, action));
-  });
+    // Swiped just after one that couldn't be saved, whose return brought this one back too
+    if (isWaiting(item.videoId)) await refreshQueue();
+  }, item.videoId);
 }
 
 // Returns the undo entry, for revertAction
 async function saveAction(item, action) {
   const addedToWatch = action === 'watched' && await addToWatchLater(item);
-  const previous = await markItems([item.videoId], action);
+  let previous;
+  try {
+    previous = await markItems([item.videoId], action);
+  } catch (err) {
+    if (addedToWatch) await removeFromWatchLater([item.videoId]);
+    throw err;
+  }
   return { action, videoId: item.videoId, count: 1, previous, addedToWatch };
 }
 
@@ -248,12 +281,12 @@ function pushUndo(entry) {
 
 function undoLast() {
   undosPending++;
-  return inOrder(async () => {
+  return save(async () => {
     if (undoStack.length === 0) return;
-    const last = undoStack.pop();
-    chrome.storage.session.set({ undoStack });
-
+    const last = undoStack.at(-1);
     await revertAction(last);
+    undoStack.pop();
+    chrome.storage.session.set({ undoStack });
     if (last.addedToWatch && watchVisible) renderWatchLater();
 
     // Reload from storage so the restored videos reappear, back on the same card
@@ -283,10 +316,11 @@ function toggleFavourite() {
   const item = queue[currentIndex];
   if (!item?.channelId) return;
   const favourite = !favourites[item.channelId];
+  favourites = { ...favourites }; // it may be the default settings' own object
   if (favourite) favourites[item.channelId] = item.channelName;
   else delete favourites[item.channelId];
   updateUI();
-  return inOrder(async () => {
+  return save(async () => {
     await setChannelPreference(item, favourite ? 'favourite' : null);
     await refreshQueue(); // its other videos move up next
   });
@@ -301,12 +335,12 @@ function muteChannel() {
   const count = queue.slice(currentIndex).filter(other => other.channelId === channelId).length;
   queue = queue.filter((other, i) => i < currentIndex || other.channelId !== channelId);
   updateUI();
-  return inOrder(async () => {
+  return save(async () => {
     const channel = { channelId, channelName };
     const previousPreference = await setChannelPreference(channel, 'muted');
     pushUndo({ action: 'muted', videoId, count, channel, previousPreference });
     await refreshQueue();
-  });
+  }, videoId);
 }
 
 btnFavourite.addEventListener('click', toggleFavourite);
@@ -622,28 +656,43 @@ window.addEventListener('blur', () => Voice.pressUp({ cancelled: true }));
 // Run / Stop buttons
 let scanning = false;
 
+function offerStop(button) {
+  button.textContent = 'Stop';
+  button.classList.add('running');
+}
+
+// Usually a "done" message frees the button. But Chrome may have stopped the background,
+// before this or while it was stopping; then none comes, so keep asking.
+async function requestStop(button, stopAction, statusAction, onStopped) {
+  button.textContent = 'Stopping...';
+  button.disabled = true;
+  const ask = action => chrome.runtime.sendMessage({ action }).catch(() => null);
+  let answer = await ask(stopAction);
+  while (button.disabled) {
+    if (!answer?.inProgress) { onStopped(); return; }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    if (button.disabled) answer = await ask(statusAction);
+  }
+}
+
 async function triggerRun() {
   const btn = document.getElementById('btnRunNow');
 
   if (scanning) {
-    // Stop the scan
-    chrome.runtime.sendMessage({ action: 'STOP_SCAN' });
-    btn.textContent = 'Stopping...';
-    btn.disabled = true;
+    requestStop(btn, 'STOP_SCAN', 'GET_SCRAPE_STATUS', () => showProgress({ phase: 'done', message: 'Stopped' }));
     return;
   }
 
   scanning = true;
-  btn.textContent = 'Stop';
-  btn.classList.add('running');
+  offerStop(btn);
 
+  // The answer comes when the scan ends. None at all means the background was stopped.
   try {
-    chrome.runtime.sendMessage({ action: 'RUN_NOW' });
+    const response = await chrome.runtime.sendMessage({ action: 'RUN_NOW' });
+    if (response?.success === false) throw new Error('it stopped unexpectedly');
   } catch (e) {
     console.error('[vInder] Run failed:', e);
-    scanning = false;
-    btn.textContent = 'Scan';
-    btn.classList.remove('running');
+    if (scanning) showProgress({ phase: 'error', message: `Scan failed: ${e.message}` });
   }
 }
 
@@ -804,12 +853,12 @@ function clearFromQueue(kind) {
   queue = queue.filter((item, i) => i < currentIndex || !cleared.has(item.videoId));
   updateUI();
 
-  return inOrder(async () => {
+  return save(async () => {
     const previous = await markItems(ids, 'ignored');
     pushUndo({ action: 'cleared', videoId: currentVideoId, count: ids.length, previous });
     // A reload that was already under way may have brought them back
     await refreshQueue();
-  });
+  }, currentVideoId);
 }
 
 document.getElementById('btnClearMenu').addEventListener('click', toggleClearPanel);
@@ -979,9 +1028,7 @@ document.getElementById('btnPushPlaylist').addEventListener('click', async () =>
   const btn = document.getElementById('btnPushPlaylist');
 
   if (pushing) {
-    chrome.runtime.sendMessage({ action: 'STOP_PUSH' });
-    btn.textContent = 'Stopping...';
-    btn.disabled = true;
+    requestStop(btn, 'STOP_PUSH', 'GET_PUSH_STATUS', () => showPushProgress({ phase: 'done', message: 'Stopped' }));
     return;
   }
 
@@ -1000,8 +1047,7 @@ document.getElementById('btnPushPlaylist').addEventListener('click', async () =>
   const playlistName = settings.playlistName || 'vInder';
 
   pushing = true;
-  btn.textContent = 'Stop';
-  btn.classList.add('running');
+  offerStop(btn);
 
   let response;
   try {
@@ -1135,6 +1181,7 @@ document.getElementById('btnConfirmAccount').addEventListener('click', async () 
       // Re-render picker so the confirmed card stays highlighted
       const settings = await getSettings();
       populateAccountDropdown(settings.accountNames || null, settings.accountIndex ?? 0, settings.confirmedAccountName || null);
+      btn.textContent = 'Confirm';
     } else {
       btn.textContent = 'Not found';
       setTimeout(() => { btn.textContent = 'Confirm'; }, 2000);
@@ -1144,7 +1191,6 @@ document.getElementById('btnConfirmAccount').addEventListener('click', async () 
     setTimeout(() => { btn.textContent = 'Confirm'; }, 2000);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Confirm';
   }
 });
 
@@ -1157,18 +1203,16 @@ document.getElementById('btnDetectAccounts').addEventListener('click', async () 
     if (resp.accounts?.length) {
       const settings = await updateSettings({ accountNames: resp.accounts });
       populateAccountDropdown(resp.accounts, settings.accountIndex ?? 0, settings.confirmedAccountName || null);
+      btn.textContent = 'Detect';
     } else {
       btn.textContent = 'None found';
       setTimeout(() => { btn.textContent = 'Detect'; }, 2000);
-      return;
     }
   } catch (e) {
     btn.textContent = 'Error';
     setTimeout(() => { btn.textContent = 'Detect'; }, 2000);
-    return;
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Detect';
   }
 });
 
@@ -1253,8 +1297,33 @@ const progressStatus = document.getElementById('progressStatus');
 const progressCounts = document.getElementById('progressCounts');
 const progressFill = document.getElementById('progressFill');
 
-function showProgress(data) {
+let progressTimer = null;
+
+function openProgress() {
+  clearTimeout(progressTimer); // an earlier result may be about to close it
+  progressFill.style.background = '';
   progressPanel.classList.add('visible');
+}
+
+// Leaves the result up for a moment. The button that started it is ready again at once:
+// one still saying Stop would start another run when pressed.
+function endProgress(phase, button, label) {
+  progressFill.classList.remove('indeterminate');
+  progressFill.style.width = '100%';
+  progressFill.style.background = phase === 'done' ? '#44bb44' : '#ff6666';
+  button.disabled = false;
+  button.textContent = label;
+  button.classList.remove('running');
+  progressTimer = setTimeout(() => {
+    progressPanel.classList.remove('visible');
+    progressFill.style.background = '';
+    progressFill.style.width = '0%';
+    progressCounts.textContent = '';
+  }, 4000);
+}
+
+function showProgress(data) {
+  openProgress();
 
   progressStatus.textContent = data.message || '';
 
@@ -1269,23 +1338,41 @@ function showProgress(data) {
   }
 
   if (data.phase === 'done' || data.phase === 'error') {
-    progressFill.classList.remove('indeterminate');
-    progressFill.style.width = '100%';
-    if (data.phase === 'done') {
-      progressFill.style.background = '#44bb44';
-    } else {
-      progressFill.style.background = '#ff6666';
-    }
     scanning = false;
-    setTimeout(() => {
-      progressPanel.classList.remove('visible');
-      progressFill.style.background = '';
-      progressFill.style.width = '0%';
-      const btn = document.getElementById('btnRunNow');
-      btn.disabled = false;
-      btn.textContent = 'Scan';
-      btn.classList.remove('running');
-    }, 4000);
+    endProgress(data.phase, document.getElementById('btnRunNow'), 'Scan');
+  } else if (!scanning) {
+    // Started before this panel was opened
+    scanning = true;
+    offerStop(document.getElementById('btnRunNow'));
+  }
+}
+
+function showPushProgress(message) {
+  // Reuse the progress bar for push updates
+  openProgress();
+  progressStatus.textContent = message.message || '';
+  if (message.total) {
+    progressFill.classList.remove('indeterminate');
+    progressFill.style.width = (message.percent || 0) + '%';
+    progressCounts.textContent = `${message.current || 0} / ${message.total} videos`;
+  }
+  if (message.phase === 'info') {
+    // Diagnostic-only — persist to log but don't change bar state
+    appendPushLog('info', message.message || '');
+  }
+  if (message.phase === 'done' || message.phase === 'error') {
+    pushing = false;
+    endProgress(message.phase, document.getElementById('btnPushPlaylist'), '▶ YouTube');
+    // Pushed videos have left Watch Later; any that failed stay, and stay selected
+    if (watchVisible) renderWatchLater({ keepSelection: true });
+
+    // Log result persistently in settings push log
+    appendPushLog(message.phase, message.message || '');
+    if (settingsVisible) getSettings().then(renderPlaylistInfo);
+  } else if (!pushing) {
+    // Started before this panel was opened
+    pushing = true;
+    offerStop(document.getElementById('btnPushPlaylist'));
   }
 }
 
@@ -1298,41 +1385,7 @@ chrome.runtime.onMessage.addListener((message) => {
     showProgress(message);
   }
   if (message.action === 'PUSH_PROGRESS') {
-    // Reuse the progress bar for push updates
-    progressPanel.classList.add('visible');
-    progressStatus.textContent = message.message || '';
-    if (message.total) {
-      progressFill.classList.remove('indeterminate');
-      progressFill.style.width = (message.percent || 0) + '%';
-      progressCounts.textContent = `${message.current || 0} / ${message.total} videos`;
-    }
-    if (message.phase === 'info') {
-      // Diagnostic-only — persist to log but don't change bar state
-      appendPushLog('info', message.message || '');
-    }
-    if (message.phase === 'done' || message.phase === 'error') {
-      progressFill.classList.remove('indeterminate');
-      progressFill.style.width = '100%';
-      progressFill.style.background = message.phase === 'done' ? '#44bb44' : '#ff6666';
-      pushing = false;
-      // Pushed videos have left Watch Later; any that failed stay, and stay selected
-      if (watchVisible) renderWatchLater({ keepSelection: true });
-
-      // Log result persistently in settings push log
-      appendPushLog(message.phase, message.message || '');
-      if (settingsVisible) getSettings().then(renderPlaylistInfo);
-
-      setTimeout(() => {
-        progressPanel.classList.remove('visible');
-        progressFill.style.background = '';
-        progressFill.style.width = '0%';
-        progressCounts.textContent = '';
-        const btn = document.getElementById('btnPushPlaylist');
-        btn.disabled = false;
-        btn.textContent = '▶ YouTube';
-        btn.classList.remove('running');
-      }, 4000);
-    }
+    showPushProgress(message);
   }
 });
 
@@ -1471,7 +1524,7 @@ document.getElementById('btnRestoreConfirm').addEventListener('click', async () 
 
 // Clear snapshots
 document.getElementById('btnClearSnapshots').addEventListener('click', async () => {
-  await chrome.storage.local.set({ channelSnapshots: {}, scrapeLog: [] });
+  await resetSnapshots();
   document.getElementById('btnClearSnapshots').textContent = 'Cleared!';
   loadScrapeLog();
   setTimeout(() => { document.getElementById('btnClearSnapshots').textContent = 'Reset Snapshots'; }, 2000);

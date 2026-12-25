@@ -164,6 +164,10 @@ A video counts as watched at 90% or more. vInder reads this from the progress ba
 - A scan opens one YouTube tab in the background and closes it again; this is normal
 - YouTube rate-limits aggressive scanning — vInder adds random delays between requests to stay under the radar
 
+## Development
+
+There is no build step. With Node 22 or later, `npm test` runs the tests and `npm run check` checks that every script parses. Nothing needs installing: the tests run the extension's own scripts against a stand-in for the browser and made-up YouTube data (see `tests/helpers`).
+
 ## Third-party software
 
 Voice control bundles [TensorFlow.js](https://github.com/tensorflow/tfjs) and its [speech-commands](https://github.com/tensorflow/tfjs-models/tree/master/speech-commands) model, both under the Apache 2.0 licence. See [voice/LICENSE-third-party.txt](voice/LICENSE-third-party.txt).
