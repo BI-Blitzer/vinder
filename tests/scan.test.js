@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { settle } = require('./helpers/chrome.js');
 const { loadBackground } = require('./helpers/background.js');
 const { guide, guideEntry, lockup, NOTHING_NEW } = require('./helpers/youtube-data.js');
 
@@ -101,6 +102,26 @@ test('missing lengths are looked up on the channel page, then the video page', a
   assert.deepEqual(result.lengths, { filled: 2, left: 0 });
   assert.deepEqual(local.data.reviewQueue.map(item => item.duration), ['4:05', '1:01']);
   assert.ok(local.data.watchLater[0].lengthCheckedAt);
+});
+
+test('lengths found so far are kept when the browser stops the background part-way', async () => {
+  const waiting = Array.from({ length: 12 }, (_, i) => ({ videoId: `v${i}` }));
+  const { get, youtube, local } = setUp({ one: ['a'], two: ['b'] },
+    { reviewQueue: [{ videoId: 'a', channelId: '@one' }], watchLater: waiting });
+  for (const { videoId } of waiting) youtube.videoPages[videoId] = 61;
+  // The last page never comes, as if the background had been stopped there
+  youtube.answer = ({ videoId }) => videoId === 'v11' && new Promise(() => {});
+  get('fillInLengths')();
+  await settle(500);
+  assert.equal(youtube.asked('/watch').length, 12);
+  assert.equal(local.data.reviewQueue[0].duration, '4:05');
+  assert.ok(local.data.watchLater.filter(item => item.duration).length >= 10);
+});
+
+test('lengths saved at the same moment are all counted', async () => {
+  const { send } = setUp({ one: ['a'], two: ['b'], three: ['c'] },
+    { watchLater: [{ videoId: 'a', channelId: '@one' }, { videoId: 'b', channelId: '@two' }, { videoId: 'c', channelId: '@three' }] });
+  assert.deepEqual((await send({ action: 'TIDY_DATA' })).lengths, { filled: 3, left: 0 });
 });
 
 test('confirming an account uses the one picked', async () => {

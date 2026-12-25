@@ -448,6 +448,7 @@ async function fetchChannelPage(channelUrl, pageType) {
 // --- Video lengths for videos queued before lengths were read ---
 
 const LENGTH_PAGES_PER_RUN = 150; // video pages are about 1 MB each; the rest wait for the next run
+const LENGTHS_PER_SAVE = 5;
 let fillingLengths = null;
 
 // Fills in lengths for the queue and Watch Later without opening tabs: each channel's
@@ -458,6 +459,14 @@ function fillInLengths() {
       const missing = await getVideosWithoutLength();
       if (missing.length === 0) return { filled: 0, left: 0 };
       const lengths = {};
+      const checked = []; // answered, but no length
+      let filled = 0;
+      // Saved along the way: the browser stops the background after 30 seconds without a
+      // chrome.* call, which these calls also prevent
+      const save = async () => {
+        const count = await storeLengths(lengths, checked);
+        filled += count; // on its own line: several saves can be waiting at once
+      };
       const wanted = new Set(missing.map(item => item.videoId));
       const found = () => missing.filter(item => lengths[item.videoId] !== undefined).length;
 
@@ -470,19 +479,21 @@ function fillInLengths() {
             if (wanted.has(item.videoId) && item.duration) lengths[item.videoId] = item.duration;
           }
         }
+        await save();
       });
       console.log(`[vInder] Lengths: ${found()} of ${missing.length} from ${channels.length} channel pages`);
 
       const remaining = missing.filter(item => lengths[item.videoId] === undefined);
-      const checked = [];
+      let asked = 0;
       await inBatches(remaining.slice(0, LENGTH_PAGES_PER_RUN), 3, async item => {
         const length = await fetchVideoLength(item.videoId);
         if (length) lengths[item.videoId] = length;
-        else if (length !== undefined) checked.push(item.videoId); // answered, but no length
+        else if (length !== undefined) checked.push(item.videoId);
+        if (++asked % LENGTHS_PER_SAVE === 0) await save();
         await randomDelay(200, 500);
       });
 
-      const filled = await storeLengths(lengths, checked);
+      await save();
       const left = missing.length - found() - checked.length;
       console.log(`[vInder] Lengths: ${filled} filled in, ${left} still to look up`);
       if (filled > 0) {
