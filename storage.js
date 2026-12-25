@@ -445,6 +445,23 @@ function saveSnapshot(channelId, videoIds) {
   });
 }
 
+// Forgets the videos seen so far, so the next scan finds them again. Reviewed ones and those
+// still queued stay noted: the tidy-up drops a mark once nothing refers to its video.
+function resetSnapshots() {
+  return withWriteLock(async () => {
+    const data = await chrome.storage.local.get([StorageKeys.PROCESSED_ITEMS, StorageKeys.REVIEW_QUEUE]);
+    const keep = new Set((data[StorageKeys.REVIEW_QUEUE] || []).map(item => item.videoId));
+    for (const [id, status] of Object.entries(data[StorageKeys.PROCESSED_ITEMS] || {})) {
+      if (status === 'watched' || status === 'ignored') keep.add(id);
+    }
+    const snapshots = await getSnapshots();
+    for (const snapshot of Object.values(snapshots)) {
+      snapshot.lastVideoIds = (snapshot.lastVideoIds || []).filter(id => keep.has(id));
+    }
+    await chrome.storage.local.set({ [StorageKeys.CHANNEL_SNAPSHOTS]: snapshots, [StorageKeys.SCRAPE_LOG]: [] });
+  });
+}
+
 async function getWatchLater() {
   const result = await chrome.storage.local.get(StorageKeys.WATCH_LATER);
   return result[StorageKeys.WATCH_LATER] || [];
@@ -594,6 +611,6 @@ if (typeof module !== 'undefined') {
     updateWatchedPercents, getVideosWithoutLength, storeLengths, isWatched, parsePublishedLabel, getPublishedTime, getPublishedText,
     withPublishedAt, storePublishedDates, updatePublishedDates,
     getWatchLater, addToWatchLater, removeFromWatchLater,
-    getSnapshots, saveSnapshot, addScrapeLog, getScrapeLog
+    getSnapshots, saveSnapshot, resetSnapshots, addScrapeLog, getScrapeLog
   };
 }

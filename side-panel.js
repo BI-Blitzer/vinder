@@ -1490,7 +1490,7 @@ document.getElementById('btnRestoreConfirm').addEventListener('click', async () 
 
 // Clear snapshots
 document.getElementById('btnClearSnapshots').addEventListener('click', async () => {
-  await chrome.storage.local.set({ channelSnapshots: {}, scrapeLog: [] });
+  await resetSnapshots();
   document.getElementById('btnClearSnapshots').textContent = 'Cleared!';
   loadScrapeLog();
   setTimeout(() => { document.getElementById('btnClearSnapshots').textContent = 'Reset Snapshots'; }, 2000);

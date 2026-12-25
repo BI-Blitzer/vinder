@@ -254,3 +254,13 @@ for (const [what, action, id, label] of [
     assert.deepEqual([$(id).textContent, $(id).disabled], [label, false]);
   });
 }
+
+test('Reset Snapshots keeps what was reviewed known, and empties the scan log', async () => {
+  const { $, local } = await loadPanel({ data: {
+    processedItems: { a: 'ignored' }, scrapeLog: [{ timestamp: 1, errors: [] }],
+    channelSnapshots: { '@one': { lastVideoIds: ['a', 'b'], lastRun: 5 } }
+  } });
+  await $('btnClearSnapshots').click();
+  assert.deepEqual(local.data.channelSnapshots, { '@one': { lastVideoIds: ['a'], lastRun: 5 } });
+  assert.deepEqual(local.data.scrapeLog, []);
+});

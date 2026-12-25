@@ -280,3 +280,17 @@ test('an ignored video older than the max age stays gone when the age is raised'
   await scan();
   assert.deepEqual(queued(), ['a']);
 });
+
+test('Reset Snapshots finds unreviewed videos again, but not reviewed ones', async () => {
+  const { scan, get, queued, local } = setUp({ one: ['ignored', 'lost', 'waiting'] });
+  await scan();
+  await get('markItems')(['ignored'], 'ignored');
+  await get('reconcileData')();
+  local.data.reviewQueue = local.data.reviewQueue.filter(item => item.videoId !== 'lost');
+  await get('resetSnapshots')();
+  // Reviewed between the reset and the next scan
+  await get('markItems')(['waiting'], 'ignored');
+  await get('reconcileData')();
+  await scan();
+  assert.deepEqual(queued(), ['lost']);
+});
