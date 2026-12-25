@@ -180,3 +180,21 @@ test('a scan the background never finished does not leave the button stuck', asy
   await settle();
   assert.equal($('btnRunNow').textContent, 'Scan');
 });
+
+test('a panel opened during a scan or push offers Stop', async () => {
+  const { $, chrome, receive } = await loadPanel({ data: { watchLater: three } });
+  receive({ action: 'SCRAPE_PROGRESS', phase: 'scraping', message: 'Scanning one' });
+  receive({ action: 'PUSH_PROGRESS', phase: 'pushing', message: 'Adding a' });
+  assert.equal($('btnRunNow').textContent, 'Stop');
+  assert.equal($('btnPushPlaylist').textContent, 'Stop');
+  await $('btnRunNow').click();
+  await $('btnPushPlaylist').click();
+  assert.deepEqual(chrome.messages.map(message => message.action), ['STOP_SCAN', 'STOP_PUSH']);
+
+  receive({ action: 'SCRAPE_PROGRESS', phase: 'scraping', message: 'Scanning two' });
+  assert.deepEqual([$('btnRunNow').textContent, $('btnRunNow').disabled], ['Stopping...', true]);
+  receive({ action: 'SCRAPE_PROGRESS', phase: 'done', message: 'Stopped' });
+  receive({ action: 'PUSH_PROGRESS', phase: 'done', message: 'Stopped' });
+  assert.deepEqual([$('btnRunNow').textContent, $('btnRunNow').disabled], ['Scan', false]);
+  assert.deepEqual([$('btnPushPlaylist').textContent, $('btnPushPlaylist').disabled], ['▶ YouTube', false]);
+});

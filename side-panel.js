@@ -622,6 +622,11 @@ window.addEventListener('blur', () => Voice.pressUp({ cancelled: true }));
 // Run / Stop buttons
 let scanning = false;
 
+function offerStop(button) {
+  button.textContent = 'Stop';
+  button.classList.add('running');
+}
+
 async function triggerRun() {
   const btn = document.getElementById('btnRunNow');
 
@@ -634,8 +639,7 @@ async function triggerRun() {
   }
 
   scanning = true;
-  btn.textContent = 'Stop';
-  btn.classList.add('running');
+  offerStop(btn);
 
   // The answer comes when the scan ends. None at all means the background was stopped.
   try {
@@ -1000,8 +1004,7 @@ document.getElementById('btnPushPlaylist').addEventListener('click', async () =>
   const playlistName = settings.playlistName || 'vInder';
 
   pushing = true;
-  btn.textContent = 'Stop';
-  btn.classList.add('running');
+  offerStop(btn);
 
   let response;
   try {
@@ -1294,6 +1297,10 @@ function showProgress(data) {
   if (data.phase === 'done' || data.phase === 'error') {
     scanning = false;
     endProgress(data.phase, document.getElementById('btnRunNow'), 'Scan');
+  } else if (!scanning) {
+    // Started before this panel was opened
+    scanning = true;
+    offerStop(document.getElementById('btnRunNow'));
   }
 }
 
@@ -1327,6 +1334,10 @@ chrome.runtime.onMessage.addListener((message) => {
       // Log result persistently in settings push log
       appendPushLog(message.phase, message.message || '');
       if (settingsVisible) getSettings().then(renderPlaylistInfo);
+    } else if (!pushing) {
+      // Started before this panel was opened
+      pushing = true;
+      offerStop(document.getElementById('btnPushPlaylist'));
     }
   }
 });
