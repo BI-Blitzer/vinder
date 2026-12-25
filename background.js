@@ -438,7 +438,7 @@ async function fetchChannelPage(channelUrl, pageType) {
       console.warn(`[vInder] Could not read ${url}`);
       return null;
     }
-    return { type: pageType, items: result.items };
+    return { type: pageType, items: result.items, missingTab: !!result.missingTab };
   } catch (err) {
     console.warn(`[vInder] Fetch failed: ${url}:`, err.message);
     return null;
@@ -569,7 +569,7 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
   const pageTypes = ['videos', 'streams'];
   const fetched = await Promise.all(pageTypes.map(pageType => fetchChannelPage(channel.channelUrl, pageType)));
   let usedTab = false;
-  let complete = true; // false if stopped, or a page couldn't be read directly
+  let complete = true; // false if stopped, or a page may not have been read properly
 
   for (let k = 0; k < pageTypes.length; k++) {
     if (scrapeAborted) { complete = false; break; }
@@ -580,6 +580,8 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
       logEntry.tabFallbacks = (logEntry.tabFallbacks || 0) + 1;
       data = await scrapeChannelPage(channel.channelUrl, pageTypes[k]);
       await randomDelay(500, 1000);
+    } else if (!data.items.length && !data.missingTab) {
+      complete = false; // a page without videos may be one whose layout YouTube has changed
     }
     if (data?.items) {
       data.items.forEach(item => {
@@ -590,6 +592,7 @@ async function scrapeChannelAndQueue(channel, logEntry, settings, historyPercent
       scraped.push(...data.items);
     }
   }
+  if (!scraped.length) complete = false;
 
   const now = Date.now();
   const allItems = scraped.map(item => withPublishedAt({ ...item, addedAt: now }));

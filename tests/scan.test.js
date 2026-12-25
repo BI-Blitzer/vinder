@@ -233,3 +233,38 @@ test('a Detect that finds nothing keeps the accounts found before', async () => 
   const { settings } = local.data;
   assert.deepEqual([settings.accountNames, settings.accountIndex, settings.confirmedAccountName], [accountNames, 1, 'Second']);
 });
+
+test('an ignored video stays gone after a page whose videos could not be recognised', async () => {
+  const unknown = ['a', 'b'].map(contentId => ({ someNewViewModel: { contentId } }));
+  // Alone, and next to a page that could be read
+  for (const streams of [[], [lockup('s')]]) {
+    const { scan, get, queued, youtube } = setUp({ one: ['a', 'b'] });
+    youtube.channels['/@one/streams'] = streams;
+    await scan();
+    await get('markItems')(['a'], 'ignored');
+    youtube.channels['/@one/videos'] = unknown;
+    await scan();
+    youtube.channels['/@one/videos'] = [lockup('a'), lockup('b')];
+    await scan();
+    assert.equal(queued().includes('a'), false);
+  }
+});
+
+test('an ignored video stays gone when YouTube shows another page instead', async () => {
+  const { scan, get, queued, youtube } = setUp({ one: ['a', 'b'] });
+  await scan();
+  await get('markItems')(['a'], 'ignored');
+  delete youtube.channels['/@one/videos']; // the home page comes instead, as for a missing tab
+  await scan();
+  youtube.channels['/@one/videos'] = [lockup('a'), lockup('b')];
+  await scan();
+  assert.deepEqual(queued(), ['b']);
+});
+
+test('videos gone from a channel are still forgotten when it has no Live tab', async () => {
+  const { scan, youtube, local } = setUp({ one: ['a', 'b'] });
+  await scan();
+  youtube.channels['/@one/videos'] = [lockup('b')];
+  await scan();
+  assert.deepEqual(local.data.channelSnapshots['@one'].lastVideoIds, ['b']);
+});
