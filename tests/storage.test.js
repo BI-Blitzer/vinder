@@ -291,3 +291,15 @@ test('a backup with damaged or hostile contents is cleaned', () => {
   assert.deepEqual(data.channelSnapshots, { c: { lastVideoIds: ['aaaaaaaaaaa'], lastRun: 1 } });
   assert.deepEqual(settings, { mutedChannels: { '@a': '@a' }, favouriteChannels: {}, sortOrder: 'found', hideWatched: false });
 });
+
+test('a queue from a damaged backup can still be sorted and shown', async () => {
+  const { get } = withData();
+  const damaged = { videoId: 'aaaaaaaaaaa', duration: ['4:05'], thumbnail: ['https://i.example/t.jpg'], title: {}, publishedLabel: 5, channelName: null, addedAt: '1' };
+  await get('restoreBackup')(get('readBackup')(JSON.stringify({
+    app: 'vInder', format: 1, reviewQueue: [damaged, fullItem('bbbbbbbbbbb')], settings: { sortOrder: 'longest' }
+  })));
+  const queue = await get('getQueue')();
+  assert.deepEqual(ids(queue), ['bbbbbbbbbbb', 'aaaaaaaaaaa']);
+  assert.equal(queue[1].duration, '');
+  assert.equal(get('getPublishedText')(queue[1]), '');
+});

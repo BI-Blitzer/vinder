@@ -530,7 +530,7 @@ function readBackup(text) {
       type: raw.type === 'stream' ? 'stream' : 'video',
       isLive: raw.isLive === true,
       watchedPercent: Number.isFinite(raw.watchedPercent) ? Math.min(100, Math.max(0, raw.watchedPercent)) : 0,
-      duration: /^\d{1,3}(:\d{2}){1,2}$/.test(raw.duration) ? raw.duration : '',
+      duration: /^\d{1,3}(:\d{2}){1,2}$/.test(raw.duration) ? string(raw.duration) : '', // a list can pass too
       channelName: string(raw.channelName),
       channelId: string(raw.channelId)
     };
